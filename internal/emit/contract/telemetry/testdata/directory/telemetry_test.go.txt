@@ -1,0 +1,256 @@
+package main
+
+// The telemetry contract on the directory app, copied there by the package contract/telemetry.
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"slices"
+	"sort"
+	"strings"
+	"testing"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
+	"__MODULE__/esdm"
+)
+
+const (
+	tmList    = "/listing/list-company"
+	tmCommand = "directory.company.list-company"
+	tmQuery   = "directory.listing.find-companies"
+)
+
+func tmCompany(slug string, name any) map[string]any {
+	return map[string]any{"slug": slug, "name": name, "district": "ML", "branchCodes": []any{}, "listedOn": "2026-01-01"}
+}
+
+type tmAnswer struct {
+	status int
+	body   map[string]any
+}
+
+func tmSend(t *testing.T, request *http.Request) tmAnswer {
+	t.Helper()
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	text, _ := io.ReadAll(response.Body)
+	var body map[string]any
+	_ = json.Unmarshal(text, &body)
+	return tmAnswer{response.StatusCode, body}
+}
+
+func tmPost(t *testing.T, base, text string) tmAnswer {
+	t.Helper()
+	request, err := http.NewRequest(http.MethodPost, base+tmList, strings.NewReader(text))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	return tmSend(t, request)
+}
+
+func tmPostJSON(t *testing.T, base string, body any) tmAnswer {
+	t.Helper()
+	text, _ := json.Marshal(body)
+	return tmPost(t, base, string(text))
+}
+
+func tmGet(t *testing.T, base, path string) tmAnswer {
+	t.Helper()
+	request, err := http.NewRequest(http.MethodGet, base+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tmSend(t, request)
+}
+
+func tmServe(t *testing.T, a *app) string {
+	t.Helper()
+	server := httptest.NewServer(router(a))
+	t.Cleanup(server.Close)
+	return server.URL
+}
+
+func tmSixCalls(t *testing.T, base string) {
+	t.Helper()
+	var statuses []int
+	for _, body := range []map[string]any{tmCompany("a", "Firma"), tmCompany("b", "Firma"), tmCompany("c", 7)} {
+		statuses = append(statuses, tmPostJSON(t, base, body).status)
+	}
+	statuses = append(statuses, tmPost(t, base, "not json").status)
+	for _, query := range []string{"page=two", "district=ML"} {
+		statuses = append(statuses, tmGet(t, base, "/listing/find-companies?"+query).status)
+	}
+	if !slices.Equal(statuses, []int{200, 200, 400, 400, 400, 400}) {
+		t.Fatalf("answers %v", statuses)
+	}
+}
+
+func TestTelemetrySpansAreTheContract(t *testing.T) {
+	a := tmApp(t)
+	exported := tmExport(t)
+	tmSixCalls(t, tmServe(t, a))
+	write := tmStore() + ".writeEvents"
+	post, get := "HTTP POST "+tmList, "HTTP GET /listing/find-companies"
+	names := exported.names()
+	slices.Sort(names)
+	names = slices.Compact(names)
+	want := []string{get, post, "router.route", write}
+	slices.Sort(want)
+	if !slices.Equal(names, want) {
+		t.Fatalf("span names %v, want %v", names, want)
+	}
+	posts := exported.named(post)
+	if len(posts) != 4 {
+		t.Fatalf("%d POST spans", len(posts))
+	}
+	for i, s := range posts {
+		failed := i >= 2
+		code := map[bool]int64{false: 200, true: 400}[failed]
+		if s.kind != trace.SpanKindServer || s.error != failed || s.attrs["http.status_code"] != code {
+			t.Errorf("POST span %d: kind %v, error %t, %v", i, s.kind, s.error, s.attrs)
+		}
+		target, _ := s.attrs["http.target"].(string)
+		if s.attrs["http.method"] != "POST" || s.attrs["url.path"] != tmList || !strings.HasSuffix(target, tmList) {
+			t.Errorf("POST span %d: %v", i, s.attrs)
+		}
+		if id, _ := s.attrs["correlation_id"].(string); id == "" {
+			t.Errorf("POST span %d has no correlation id: %v", i, s.attrs)
+		}
+	}
+	routed := exported.named("router.route")
+	wantRouted := []struct {
+		failed      bool
+		router, msg string
+	}{{false, "commandRouter", tmCommand}, {false, "commandRouter", tmCommand}, {true, "commandRouter", tmCommand},
+		{true, "queryRouter", tmQuery}, {true, "queryRouter", tmQuery}}
+	if len(routed) != len(wantRouted) {
+		t.Fatalf("%d router spans", len(routed))
+	}
+	for i, s := range routed {
+		w := wantRouted[i]
+		if s.kind != trace.SpanKindInternal || s.error != w.failed || s.attrs["messaging.router_name"] != w.router || s.attrs["messaging.destination"] != w.msg {
+			t.Errorf("router span %d: kind %v, error %t, %v", i, s.kind, s.error, s.attrs)
+		}
+		id, _ := s.attrs["correlation_id"].(string)
+		if s.attrs["messaging.system"] != "nimbusRouter" || s.attrs["messaging.operation"] != "route" || id == "" {
+			t.Errorf("router span %d: %v", i, s.attrs)
+		}
+	}
+	if routed[0].attrs["correlation_id"] != posts[0].attrs["correlation_id"] {
+		t.Errorf("the router span has another correlation id than its request")
+	}
+	writes := exported.named(write)
+	if len(writes) != 2 {
+		t.Fatalf("%d store spans", len(writes))
+	}
+	for _, s := range writes {
+		if s.kind != trace.SpanKindClient || s.error || s.attrs["db.system"] != tmStore() || s.attrs["db.operation"] != "writeEvents" {
+			t.Errorf("store span: kind %v, error %t, %v", s.kind, s.error, s.attrs)
+		}
+	}
+}
+
+func TestTelemetryMetricsAreTheContract(t *testing.T) {
+	a := tmApp(t)
+	exported := tmExport(t)
+	tmSixCalls(t, tmServe(t, a))
+	store := tmStore()
+	measured := exported.measured(t)
+	var names []string
+	for name := range measured {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	want := []string{store + "_event_size_bytes", store + "_operation_duration_seconds", store + "_operation_total",
+		"router_messages_routed_total", "router_routing_duration_seconds"}
+	if !slices.Equal(names, want) {
+		t.Fatalf("metrics %v, want %v", names, want)
+	}
+	count := func(router, message, status string, n int64) tmPoint {
+		return tmPoint{tmLabels(attribute.NewSet(attribute.String("router_name", router), attribute.String("message_type", message),
+			attribute.String("status", status))), n}
+	}
+	routed := []tmPoint{count("commandRouter", tmCommand, "error", 1), count("commandRouter", tmCommand, "success", 2),
+		count("queryRouter", tmQuery, "error", 2)}
+	sort.Slice(routed, func(i, j int) bool { return routed[i].labels < routed[j].labels })
+	if got := measured["router_messages_routed_total"].points; !slices.Equal(got, routed) {
+		t.Errorf("router_messages_routed_total %v, want %v", got, routed)
+	}
+	routing := measured["router_routing_duration_seconds"]
+	if routing.unit != "s" || len(routing.points) == 0 {
+		t.Errorf("router_routing_duration_seconds %v", routing)
+	}
+	for _, p := range routing.points {
+		var labels map[string]string
+		_ = json.Unmarshal([]byte(p.labels), &labels)
+		if len(labels) != 2 || labels["router_name"] == "" || labels["message_type"] == "" {
+			t.Errorf("router_routing_duration_seconds labels %s", p.labels)
+		}
+	}
+	operations := []tmPoint{{`{"operation":"writeEvents","status":"success"}`, 2}}
+	if got := measured[store+"_operation_total"].points; !slices.Equal(got, operations) {
+		t.Errorf("%s_operation_total %v", store, got)
+	}
+	if got := measured[store+"_operation_duration_seconds"]; got.unit != "s" || !slices.Equal(got.points, []tmPoint{{`{"operation":"writeEvents"}`, 2}}) {
+		t.Errorf("%s_operation_duration_seconds %v", store, got)
+	}
+	if got := measured[store+"_event_size_bytes"]; got.unit != "By" || !slices.Equal(got.points, []tmPoint{{`{}`, 2}}) {
+		t.Errorf("%s_event_size_bytes %v", store, got)
+	}
+}
+
+func TestTelemetryRefusedFieldIsARouterError(t *testing.T) {
+	a := tmApp(t)
+	exported := tmExport(t)
+	refused := tmPostJSON(t, tmServe(t, a), tmCompany("a", 7))
+	if refused.status != 400 || refused.body["error"] != "INVALID_INPUT" {
+		t.Fatalf("answer %d %v", refused.status, refused.body)
+	}
+	if routed := exported.named("router.route"); len(routed) != 1 || !routed[0].error {
+		t.Fatalf("router spans %v", routed)
+	}
+	want := []tmPoint{{tmLabels(attribute.NewSet(attribute.String("router_name", "commandRouter"), attribute.String("message_type", tmCommand),
+		attribute.String("status", "error"))), 1}}
+	if got := exported.measured(t)["router_messages_routed_total"].points; !slices.Equal(got, want) {
+		t.Fatalf("router_messages_routed_total %v", got)
+	}
+}
+
+func TestTelemetryNotJSONNeverReachesTheRouter(t *testing.T) {
+	a := tmApp(t)
+	exported := tmExport(t)
+	refused := tmPost(t, tmServe(t, a), "not json")
+	details, _ := refused.body["details"].(map[string]any)
+	if refused.status != 400 || details["errorCode"] != "INVALID_BODY" {
+		t.Fatalf("answer %d %v", refused.status, refused.body)
+	}
+	if names := exported.names(); !slices.Equal(names, []string{"HTTP POST " + tmList}) {
+		t.Fatalf("spans %v", names)
+	}
+	if !exported.named("HTTP POST " + tmList)[0].error {
+		t.Fatal("the HTTP span is no error")
+	}
+	if _, ok := exported.measured(t)["router_messages_routed_total"]; ok {
+		t.Fatal("a body that did not parse was counted as routed")
+	}
+}
+
+func TestTelemetryNoEndpointNoExporter(t *testing.T) {
+	for _, name := range []string{"OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_SERVICE_NAME"} {
+		if _, ok := os.LookupEnv(name); ok {
+			t.Fatalf("%s is set", name)
+		}
+	}
+	if esdm.TelemetryFromEnv("app") != nil {
+		t.Fatal("an exporter without OTEL_EXPORTER_OTLP_ENDPOINT")
+	}
+}

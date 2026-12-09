@@ -1,0 +1,7 @@
+package esdm
+
+// SetUpgradeWrites makes step run before each write of an upgrade; a test seam, copied in for the upgrade tests only.
+func SetUpgradeWrites(step func() error) { upgradeWrites = step }
+
+// SetUpgradeOf makes an upgrade derive the fields of a row with of.
+func SetUpgradeOf(of func(*Derived, *Object) *Object) { upgradeOf = of }

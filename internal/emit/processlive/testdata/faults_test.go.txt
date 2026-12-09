@@ -1,0 +1,457 @@
+package process_test
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+
+	"library/esdm"
+	"library/process"
+)
+
+var (
+	scheduleEvents = []string{"opened", "opened-due", "renewed", "renewed-due", "renewed-due", "held", "reminded", "overdue", "overdue", "returned"}
+	scheduleFaults = []string{"none", "again", "older", "rival", "kill", "lost-send", "lost-answer", "halt"}
+)
+
+// faultStep is one step of the schedule of the fault tests (vectors/README.md, "The fault tests").
+type faultStep struct {
+	event, instance, fault string
+	at                     int64
+	after                  *uint64
+	repair                 string
+}
+
+func schedule(seed uint64) []faultStep {
+	x := seed
+	pick := func(n uint64) uint64 {
+		x = x * 48271 % 2147483647
+		return x % n
+	}
+	for range 10 {
+		pick(1)
+	}
+	var steps []faultStep
+	for at := int64(1); at <= 16; at++ {
+		instance := []string{"i1", "i2"}[pick(2)]
+		event, fault, k := scheduleEvents[pick(10)], scheduleFaults[pick(8)], pick(10)
+		step := faultStep{event: event, instance: instance, at: at, fault: fault}
+		switch fault {
+		case "kill":
+			after := k % 5
+			step.after = &after
+		case "halt":
+			step.repair = map[bool]string{true: "retry", false: "skip"}[k%2 == 0]
+		}
+		steps = append(steps, step)
+	}
+	return steps
+}
+
+// vectors is a suite of the family's vectors as JSON.
+func vectors(t *testing.T, name string) *esdm.Object {
+	t.Helper()
+	dir := os.Getenv("FAMILY_DIR")
+	if dir == "" {
+		t.Fatal("FAMILY_DIR is not set")
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "vectors", name+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	read, err := esdm.ParseJSON(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return read.(*esdm.Object)
+}
+
+func scheduleFeedEvent(events *esdm.Object, name, instance string, at int64) process.FeedEvent {
+	event := events.At(name).(*esdm.Object)
+	data := esdm.Clone(event.At("data")).(*esdm.Object)
+	data.Set("id", instance)
+	return process.FeedEvent{ID: strconv.FormatInt(at, 10), Position: at, Type: event.At("type").(string),
+		Time: fmt.Sprintf("2026-01-01T00:00:%02d.000Z", at), Data: data}
+}
+
+// whole gives the event until it is taken, as the feed does, and works until the instance is idle; an engine that is
+// gone ends it early.
+func (s *Stage) whole(engine *process.Engine, event process.FeedEvent, alive func() bool) error {
+	for {
+		err := engine.Handle(event)
+		if err == nil {
+			break
+		}
+		if !alive() {
+			return nil
+		}
+		if failure := esdm.Classify(err); !failure.IsTransient() {
+			return failure
+		}
+	}
+	before := ""
+	for alive() {
+		if err := engine.Tick(); err != nil && alive() {
+			return err
+		}
+		for engine.IsBusy() && alive() {
+			time.Sleep(time.Millisecond)
+		}
+		time.Sleep(3 * time.Millisecond)
+		now, err := s.snapshot()
+		if err != nil {
+			return err
+		}
+		if now == before {
+			return nil
+		}
+		before = now
+	}
+	return nil
+}
+
+func (s *Stage) snapshot() (string, error) {
+	cursor, err := s.Rows().Find(context.Background(), bson.D{}, options.Find().SetSort(bson.D{field("_id", 1)}))
+	if err != nil {
+		return "", err
+	}
+	var records []bson.D
+	if err := cursor.All(context.Background(), &records); err != nil {
+		return "", err
+	}
+	var parked []string
+	if err := s.Inbox().Distinct(context.Background(), "_id", bson.D{}).Decode(&parked); err != nil {
+		return "", err
+	}
+	slices.Sort(parked)
+	return text([]any{len(s.Acts.IDs()), plain(records), parked}), nil
+}
+
+func (s *Stage) runFault(events *esdm.Object, step faultStep) {
+	t := s.t
+	t.Helper()
+	event := scheduleFeedEvent(events, step.event, step.instance, step.at)
+	sends := s.Acts.Sends
+	sends.Set(nil, Works)
+	switch step.fault {
+	case "again":
+		must(t, s.Feed(event))
+		must(t, s.whole(s.Engine, event, always()))
+	case "rival":
+		rival := s.Another()
+		var wg sync.WaitGroup
+		errs := make([]error, 2)
+		for n, engine := range []*process.Engine{s.Engine, rival} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				errs[n] = s.whole(engine, event, always())
+			}()
+		}
+		wg.Wait()
+		for _, err := range errs {
+			must(t, err)
+		}
+	case "kill":
+		mortal := s.MortalAfter(*step.after)
+		done := make(chan error, 1)
+		go func() { done <- s.whole(mortal.Engine, event, mortal.Alive()) }()
+		select {
+		case err := <-done:
+			if !mortal.Dead() {
+				must(t, err)
+				return
+			}
+		case <-mortal.Died():
+		}
+		must(t, s.whole(s.Engine, event, always()))
+	case "lost-send":
+		sends.Set([]Does{Away()}, Works)
+		must(t, s.whole(s.Engine, event, always()))
+	case "lost-answer":
+		sends.Set([]Does{LosesTheAnswer}, Works)
+		must(t, s.whole(s.Engine, event, always()))
+	case "halt":
+		sends.Set(nil, Boom())
+		must(t, s.whole(s.Engine, event, always()))
+		halted, isHalted := s.Record(step.instance)["halted"].(map[string]any)
+		if !isHalted {
+			return
+		}
+		want(t, "attempts", halted["attempts"], 3)
+		must(t, s.whole(s.Engine, event, always()))
+		want(t, "the halt", s.Record(step.instance)["halted"], halted)
+		sends.Set(nil, Works)
+		command := halted["command"].(map[string]any)["id"].(string)
+		var err error
+		if step.repair == "retry" {
+			_, err = esdm.RetryInstance(context.Background(), s.DB, NAME, step.instance)
+		} else {
+			_, err = esdm.SkipInstance(context.Background(), s.DB, NAME, step.instance, command)
+		}
+		must(t, err)
+		s.Quiet()
+	default:
+		must(t, s.whole(s.Engine, event, always()))
+	}
+}
+
+// inOrder names every arming id by the order in which it appears, in the commands that took effect and then in the
+// records.
+func inOrder(run map[string]any) map[string]any {
+	var seen []string
+	named := func(id string) string {
+		place := slices.Index(seen, id)
+		if place < 0 {
+			seen = append(seen, id)
+			place = len(seen) - 1
+		}
+		return fmt.Sprintf("t%d", place)
+	}
+	for _, item := range run["sent"].([]any) {
+		command := item.(map[string]any)
+		parts := strings.Split(command["id"].(string), ":")
+		if _, err := strconv.ParseInt(parts[2], 10, 64); err != nil {
+			parts[2] = named(parts[2])
+		}
+		command["id"] = strings.Join(parts, ":")
+	}
+	for _, item := range run["records"].([]any) {
+		timers := item.(map[string]any)["timers"].(map[string]any)
+		for _, name := range slices.Sorted(maps.Keys(timers)) {
+			timer := timers[name].(map[string]any)
+			timer["armingId"] = named(timer["armingId"].(string))
+		}
+	}
+	return run
+}
+
+func holds(t *testing.T, events *esdm.Object, seed uint64, expected *esdm.Object) {
+	t.Helper()
+	s := NewStage(t)
+	steps := schedule(seed)
+	for _, step := range steps {
+		position := func() float64 {
+			if p, ok := s.Record(step.instance)["position"].(float64); ok {
+				return p
+			}
+			return -1
+		}
+		before := position()
+		if step.fault == "older" && step.at > 1 {
+			older := steps[step.at/2-1]
+			s.Acts.Sends.Set(nil, Works)
+			must(t, s.whole(s.Engine, scheduleFeedEvent(events, older.event, older.instance, older.at), always()))
+		}
+		s.runFault(events, step)
+		record := s.Record(step.instance)
+		if position() < before || record["halted"] != nil {
+			t.Fatalf("seed %d, %+v: %s", seed, step, text(record))
+		}
+	}
+	records := []any{}
+	for _, instance := range []string{"i1", "i2"} {
+		if record := s.Record(instance); record != nil {
+			records = append(records, record)
+		}
+	}
+	sent := []any{}
+	for _, effect := range s.Acts.Effects() {
+		sent = append(sent, map[string]any{"id": effect.ID, "command": effect.Command, "data": effect.Data})
+	}
+	got := inOrder(map[string]any{"records": records, "sent": sent})
+	wanted := plain(esdm.NewObject("records", expected.At("records"), "sent", expected.At("sent"))).(map[string]any)
+	for _, command := range wanted["sent"].([]any) {
+		delete(command.(map[string]any), "type")
+	}
+	if !same(got, inOrder(wanted)) {
+		t.Fatalf("seed %d: got %s\nwant %s", seed, text(got), text(wanted))
+	}
+}
+
+// blueprint-test: P0006-5.faults-of-a-seed-change-nothing
+func TestFaultsOfASeedChangeNothing(t *testing.T) {
+	RecordPauses()
+	suite := vectors(t, "pm-schedule")
+	events := suite.At("data").(*esdm.Object).At("events").(*esdm.Object)
+	asked := 0
+	for _, item := range suite.At("cases").([]any) {
+		c := item.(*esdm.Object)
+		seed, _ := esdm.Integer(esdm.ToBSON(c.At("input").(*esdm.Object).At("seed")))
+		if seed < 1 || seed > 20 {
+			continue
+		}
+		asked++
+		t.Run(fmt.Sprintf("seed-%d", seed), func(t *testing.T) {
+			holds(t, events, uint64(seed), c.At("expect").(*esdm.Object).At("value").(*esdm.Object))
+		})
+	}
+	want(t, "seeds", asked, 20)
+}
+
+// blueprint-test: P0006-5.faults-of-many-seeds-change-nothing
+func TestFaultsOfManySeedsChangeNothing(t *testing.T) {
+	if os.Getenv("ESDM_IT_FULL") == "" {
+		t.Skip("full tier: ESDM_IT_FULL is not set")
+	}
+	RecordPauses()
+	events := vectors(t, "pm-schedule").At("data").(*esdm.Object).At("events").(*esdm.Object)
+	for seed := uint64(1); seed <= 200; seed++ {
+		t.Run(fmt.Sprintf("seed-%d", seed), func(t *testing.T) {
+			holds(t, events, seed, pureRun(t, events, schedule(seed)))
+		})
+	}
+}
+
+// advance is one trigger against the record before it; the commands go to the end of the outbox that is there.
+func advance(t *testing.T, acts *Acts, before *process.Instance, event *process.FeedEvent, timer, arming string) *process.Instance {
+	t.Helper()
+	var next *process.Step
+	var err error
+	switch {
+	case event != nil:
+		next, err = process.OnEvent(acts, before, *event)
+	case before == nil:
+		return nil
+	default:
+		next, err = process.OnTimer(acts, before, timer, arming)
+	}
+	if err != nil {
+		t.Fatalf("a step: %v", err)
+	}
+	if next == nil {
+		return nil
+	}
+	instance := next.Instance
+	var owed []process.Outgoing
+	if before != nil {
+		owed = before.Outbox
+	}
+	instance.Outbox = append(slices.Clone(owed), next.Commands...)
+	return instance
+}
+
+// pureRun is a schedule without its faults: after each event the due timers fire and the commands are sent.
+func pureRun(t *testing.T, events *esdm.Object, steps []faultStep) *esdm.Object {
+	acts := NewActs(t)
+	byKey := map[string]*process.Instance{}
+	sent := []any{}
+	for _, step := range steps {
+		event := scheduleFeedEvent(events, step.event, step.instance, step.at)
+		current := advance(t, acts, byKey[step.instance], &event, "", "")
+		if current == nil {
+			current = byKey[step.instance]
+		}
+		for current != nil {
+			if len(current.Outbox) > 0 {
+				command := current.Outbox[0]
+				current.Outbox = current.Outbox[1:]
+				if step.repair != "skip" {
+					sent = append(sent, process.Commands([]process.Outgoing{command})...)
+				}
+				continue
+			}
+			now := esdm.ISO(time.Now())
+			names := slices.Sorted(maps.Keys(current.Timers))
+			at := slices.IndexFunc(names, func(name string) bool { return current.Timers[name].Due <= now })
+			if at < 0 {
+				break
+			}
+			name := names[at]
+			current = advance(t, acts, current, nil, name, current.Timers[name].ArmingID)
+		}
+		if current != nil {
+			byKey[step.instance] = current
+		}
+	}
+	records := []any{}
+	for _, key := range slices.Sorted(maps.Keys(byKey)) {
+		record := process.Record(byKey[key])
+		record.Set("outbox", process.Commands(byKey[key].Outbox))
+		record.Set("halted", nil)
+		records = append(records, record)
+	}
+	return esdm.NewObject("records", records, "sent", sent)
+}
+
+// blueprint-test: V.pm-commit-guard
+func TestVPmCommitGuard(t *testing.T) {
+	suite := vectors(t, "pm-commit-guard")
+	s := NewStage(t)
+	ctx := context.Background()
+	failures, asked := []string{}, 0
+	for _, item := range suite.At("cases").([]any) {
+		c := item.(*esdm.Object)
+		input := c.At("input").(*esdm.Object)
+		_, err := s.Rows().DeleteMany(ctx, bson.D{})
+		must(t, err)
+		stored, isStored := input.At("stored").(*esdm.Object)
+		if isStored {
+			s.Put(esdm.Doc(stored))
+		}
+		g := input.At("guard").(*esdm.Object)
+		position, _ := esdm.Integer(esdm.ToBSON(g.At("position")))
+		guard := process.EventGuard(position)
+		if g.At("kind") != "event" {
+			timer, _ := g.At("timer").(string)
+			arming, _ := g.At("armingId").(string)
+			guard = process.TimerGuard(position, timer, arming)
+		}
+		key := "l1"
+		if isStored {
+			key = stored.At("_id").(string)
+		}
+		instance := process.Fresh(s.Acts, key)
+		instance.Position = position
+		instance.State.Set("probe", "written")
+		applied, err := process.Commit(s.Rows(), &process.Step{Instance: instance}, guard)
+		must(t, err)
+		written := false
+		if record := s.Record(key); record != nil {
+			written = record["state"].(map[string]any)["probe"] == "written"
+		}
+		if written != applied {
+			t.Fatalf("%s: written %v, but the commit says %v", c.At("id"), written, applied)
+		}
+		asked++
+		if expected := c.At("expect").(*esdm.Object).At("value"); expected != applied {
+			failures = append(failures, fmt.Sprintf("%s: got %v, want %v", c.At("id"), applied, expected))
+		}
+	}
+	if asked == 0 || len(failures) > 0 {
+		t.Fatalf("%d of %d failed:\n%s", len(failures), asked, strings.Join(failures, "\n"))
+	}
+}
+
+// link is one plain error of a chain, wrapping the next.
+type link struct {
+	message string
+	cause   error
+}
+
+func (l *link) Error() string { return l.message }
+func (l *link) Unwrap() error { return l.cause }
+
+func TestCauseChainIsRead32LinksDeep(t *testing.T) {
+	for at, kind := range map[int]esdm.FailureKind{32: esdm.Transient, 33: esdm.Fatal} {
+		var chain error = syscall.ECONNREFUSED
+		for i := at - 1; i >= 1; i-- {
+			chain = &link{message: fmt.Sprintf("link %d", i), cause: chain}
+		}
+		if got := esdm.Classify(chain).Kind; got != kind {
+			t.Errorf("refused at link %d: %v, want %v", at, got, kind)
+		}
+	}
+}

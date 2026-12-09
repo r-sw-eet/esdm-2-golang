@@ -1,0 +1,24 @@
+package main
+
+import (
+	"strings"
+	"testing"
+)
+
+var tooLargeEvent = refusalOf(413, "BODY_TOO_LARGE", "An event of this command is larger than the event store accepts", "BODY_TOO_LARGE")
+
+func TestEventAboveTheLimitOfTheStoreIs413(t *testing.T) {
+	x := ready(t)
+	list := func(name string) answer {
+		return x.post(listPath, map[string]any{"id": "a", "name": name, "email": "a@example.org"})
+	}
+	if got := envelope(list(strings.Repeat("x", 100_000))); got != tooLargeEvent {
+		t.Fatalf("a long name: %s", got)
+	}
+	if stored := len(x.events()); stored != 0 {
+		t.Fatalf("%d stored", stored)
+	}
+	if taken := list("x"); taken.status != 200 {
+		t.Fatalf("a short name: %s", taken)
+	}
+}

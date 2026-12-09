@@ -1,0 +1,251 @@
+package listing
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/event"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+
+	"__MODULE__/esdm"
+)
+
+// watchedRows is a database of its own on the read store of the tests that counts the whole rows its answers hold.
+func watchedRows(t *testing.T) (*mongo.Database, *atomic.Int64) {
+	t.Helper()
+	var read atomic.Int64
+	// A row may come in a batch or inside a document of an aggregation, so every document of an answer is looked at.
+	var count func(doc bson.Raw)
+	count = func(doc bson.Raw) {
+		if doc.Lookup("slug").Type != 0 && doc.Lookup("name").Type != 0 {
+			read.Add(1)
+			return
+		}
+		elements, _ := doc.Elements()
+		for _, e := range elements {
+			switch v := e.Value(); v.Type {
+			case bson.TypeEmbeddedDocument:
+				count(v.Document())
+			case bson.TypeArray:
+				values, _ := v.Array().Values()
+				for _, item := range values {
+					if inner, ok := item.DocumentOK(); ok {
+						count(inner)
+					}
+				}
+			}
+		}
+	}
+	monitor := &event.CommandMonitor{Succeeded: func(_ context.Context, e *event.CommandSucceededEvent) { count(e.Reply) }}
+	client, err := mongo.Connect(options.Client().ApplyURI(os.Getenv("ESDM_IT_MONGO_URL")).SetMonitor(monitor))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := client.Database(fmt.Sprintf("rows_%d", time.Now().UnixNano()))
+	t.Cleanup(func() {
+		_ = db.Drop(context.Background())
+		_ = client.Disconnect(context.Background())
+	})
+	if err := esdm.EnsureIndexes(context.Background(), db, Companies); err != nil {
+		t.Fatal(err)
+	}
+	return db, &read
+}
+
+// fill makes the rows the only ones, written as the projection writes them.
+func fill(t *testing.T, db *mongo.Database, rows []*esdm.Object) {
+	t.Helper()
+	if _, err := db.Collection(Companies.Collection).DeleteMany(context.Background(), bson.D{}); err != nil {
+		t.Fatal(err)
+	}
+	for n, row := range rows {
+		event := esdm.StoredEvent{ID: strconv.Itoa(n + 1), Type: "directory.company.listed", Data: []byte(`{"payload":` + esdm.Text(row) + `}`)}
+		if err := ProjectCompanies(context.Background(), db, event); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func rowText(o *esdm.Object, name string) string {
+	s, _ := o.At(name).(string)
+	return s
+}
+
+func codes(o *esdm.Object) []any {
+	list, _ := o.At("branchCodes").([]any)
+	return list
+}
+
+// scan is the answer of a list over all rows: filtered, sorted with the id last, and cut to the page.
+func scan(t *testing.T, rows []*esdm.Object, request, sort string, size int) string {
+	t.Helper()
+	given, err := url.ParseQuery(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed := func(name string) []any {
+		out := []any{}
+		for _, v := range given[name] {
+			out = append(out, v)
+		}
+		return out
+	}
+	districts, branches, branch := listed("districts"), listed("branches"), listed("branch")
+	var hits []*esdm.Object
+	for _, row := range rows {
+		if (len(districts) == 0 || slices.Contains(districts, row.At("district"))) && (len(branch) == 0 || slices.Contains(codes(row), branch[0])) &&
+			(len(branches) == 0 || slices.ContainsFunc(codes(row), func(c any) bool { return slices.Contains(branches, c) })) {
+			hits = append(hits, row)
+		}
+	}
+	if s := given.Get("sort"); s != "" {
+		sort = s
+	}
+	slices.SortStableFunc(hits, func(a, b *esdm.Object) int {
+		first := 0
+		switch sort {
+		case "name":
+			first = cmp.Or(cmp.Compare(esdm.SortCopy(rowText(a, "name")), esdm.SortCopy(rowText(b, "name"))), cmp.Compare(rowText(a, "name"), rowText(b, "name")))
+		case "-listedOn":
+			first = cmp.Compare(rowText(b, "listedOn"), rowText(a, "listedOn"))
+		}
+		return cmp.Or(first, cmp.Compare(rowText(a, "id"), rowText(b, "id")))
+	})
+	page, pageSize := 1, size
+	if v := given.Get("page"); v != "" {
+		page, _ = strconv.Atoi(v)
+	}
+	if v := given.Get("pageSize"); v != "" {
+		pageSize, _ = strconv.Atoi(v)
+	}
+	ids := []string{}
+	for i := (page - 1) * pageSize; i < len(hits) && i < page*pageSize; i++ {
+		ids = append(ids, rowText(hits[i], "id"))
+	}
+	return fmt.Sprintf("%v of %d", ids, len(hits))
+}
+
+// asked is the answer of the app in the shape of scan.
+func asked(t *testing.T, db *mongo.Database, query func(context.Context, *mongo.Database, string) (*esdm.Object, *esdm.APIError), request string) string {
+	t.Helper()
+	answer, refused := query(context.Background(), db, request)
+	if refused != nil {
+		t.Fatalf("%s: %v", request, refused)
+	}
+	items, _ := answer.At("items").([]any)
+	ids := []string{}
+	for _, item := range items {
+		ids = append(ids, rowText(item.(*esdm.Object), "id"))
+	}
+	return fmt.Sprintf("%v of %s", ids, esdm.Text(answer.At("total")))
+}
+
+func company(i int) *esdm.Object {
+	codes := []any{"Z"}
+	switch {
+	case i%40 == 7:
+		codes = []any{"X", "Y"}
+	case i%5 == 0:
+		codes = []any{"Y"}
+	}
+	id := fmt.Sprintf("c%03d", i)
+	return esdm.NewObject("id", id, "slug", "s-"+id, "name", "Firma "+id, "district", []string{"ML", "SP", "OQ"}[i%3], "branchCodes", codes, "listedOn", "2026-01-01")
+}
+
+func TestListIsFilteredAndCutInTheStore(t *testing.T) {
+	db, read := watchedRows(t)
+	var rows []*esdm.Object
+	for i := range 200 {
+		rows = append(rows, company(i))
+	}
+	fill(t, db, rows)
+	for _, c := range []struct {
+		request string
+		left    int64
+	}{{"branch=X", 5}, {"branches=X&branches=Y", 15}, {"branches=X&branches=Y&districts=ML&page=2", 0}, {"page=2", 15}} {
+		read.Store(0)
+		got := asked(t, db, QueryFindCompanies, c.request)
+		if want := scan(t, rows, c.request, "name", 15); got != want || read.Load() != c.left {
+			t.Fatalf("%s: %s with %d rows read, want %s with %d", c.request, got, read.Load(), want, c.left)
+		}
+	}
+}
+
+func TestListAnswersLikeAScanForEveryCombination(t *testing.T) {
+	file, err := os.ReadFile(filepath.Join(os.Getenv("FAMILY_DIR"), "vectors", "list.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := esdm.ParseJSON(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := parsed.(*esdm.Object).At("data").(*esdm.Object)
+	given := func(name string, values ...string) []string {
+		out := []string{""}
+		for _, v := range values {
+			out = append(out, name+"="+v)
+		}
+		return out
+	}
+	product := func(lists ...[]string) []string {
+		all := []string{""}
+		for _, list := range lists {
+			var next []string
+			for _, head := range all {
+				for _, part := range list {
+					next = append(next, strings.Trim(head+"&"+part, "&"))
+				}
+			}
+			all = next
+		}
+		return all
+	}
+	districts := given("districts", "ML", "SP&districts=OQ", "XX")
+	finds := product(districts, given("branch", "CT-1", "CT-3", "nothing"), given("branches", "CT-1", "CT-2&branches=CT-3"),
+		given("sort", "name", "-listedOn"), given("page", "1", "2", "5"), given("pageSize", "1", "3", "50"))
+	maps := product(districts, given("pageSize", "1", "7", "5000"))
+	db, _ := watchedRows(t)
+	var failures []string
+	asks := 0
+	for _, name := range data.Keys() {
+		var rows []*esdm.Object
+		for _, row := range data.At(name).([]any) {
+			rows = append(rows, row.(*esdm.Object))
+		}
+		fill(t, db, rows)
+		for _, q := range []struct {
+			query    func(context.Context, *mongo.Database, string) (*esdm.Object, *esdm.APIError)
+			requests []string
+			sort     string
+			size     int
+		}{{QueryFindCompanies, finds, "name", 15}, {QueryMapCompanies, maps, "", 5000}} {
+			for _, request := range q.requests {
+				asks++
+				if got, want := asked(t, db, q.query, request), scan(t, rows, request, q.sort, q.size); got != want {
+					failures = append(failures, fmt.Sprintf("%s %s: got %s, want %s", name, request, got, want))
+				}
+			}
+		}
+		for _, row := range rows {
+			if got := asked(t, db, QueryGetCompanyBySlug, "slug="+url.QueryEscape(rowText(row, "slug"))); got != fmt.Sprintf("[%s] of 1", rowText(row, "id")) {
+				failures = append(failures, fmt.Sprintf("%s %s: %s", name, rowText(row, "slug"), got))
+			}
+		}
+	}
+	if len(failures) > 0 || asks != 3*(4*4*3*3*4*4+4*4) {
+		t.Fatalf("%d of %d differ: %v", len(failures), asks, failures[:min(len(failures), 10)])
+	}
+}

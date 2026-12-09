@@ -1,0 +1,66 @@
+//go:build esdmscan
+
+package esdm
+
+import (
+	"strings"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+)
+
+// Scan is the answer worked out over all rows: those every filter admits, and per facet those the other filters admit.
+// Only tests compare a search with it, so it builds with the tag esdmscan alone.
+func (s *Search) Scan(stored, branch map[string]bool, admitted []bson.D, perFacet [][]bson.D) *Object {
+	var near *[2]float64
+	if text, ok := s.Params.At("near").(string); ok {
+		point, _ := SearchPoint(s.Query, text)
+		near = &point
+	}
+	q, _ := s.Params.At("q").(string)
+	spec := s.Derived.Search
+	words := spec.QueryWords(q, stored, branch)
+	// A `q` that holds no word finds nothing.
+	asks := func(doc bson.D) bool {
+		if strings.TrimSpace(q) == "" {
+			return true
+		}
+		row, _ := FromBSON(doc).(*Object)
+		_, hit := spec.hit(row, words)
+		return len(words) > 0 && hit
+	}
+	var all []scored
+	for _, doc := range admitted {
+		if !asks(doc) {
+			continue
+		}
+		if row, ok := s.scoredRow(doc, words, near); ok {
+			all = append(all, row)
+		}
+	}
+	total := len(all)
+	page := s.pageOf(all)
+	ids := make([]any, 0, len(page))
+	for _, row := range page {
+		ids = append(ids, keyText(FromBSON(row.id)))
+	}
+	out := NewObject("total", Number(total), "ids", ids)
+	counts := make([]map[string]int64, len(s.Facets))
+	for i, facet := range s.Facets {
+		var rows []*Object
+		for _, doc := range perFacet[i] {
+			if asks(doc) {
+				rows = append(rows, FromBSON(doc).(*Object))
+			}
+		}
+		counts[i] = tally(rows, facet)
+	}
+	s.addFacets(out, counts)
+	if near != nil || len(words) > 0 {
+		hits := make([]any, 0, len(page))
+		for i := range page {
+			hits = append(hits, s.beside(&page[i]))
+		}
+		out.Set("hits", hits)
+	}
+	return out
+}

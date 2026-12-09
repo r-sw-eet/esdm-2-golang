@@ -1,0 +1,291 @@
+{
+ "apiVersion": "schema.esdm.io/core/v1",
+ "kind": "domain",
+ "name": "lab"
+}
+---
+{
+ "apiVersion": "schema.esdm.io/core/v1",
+ "kind": "bounded-context",
+ "name": "work",
+ "scope": {
+  "domain": "lab"
+ }
+}
+---
+{
+ "apiVersion": "schema.esdm.io/core/v1",
+ "kind": "aggregate",
+ "name": "item",
+ "scope": {
+  "domain": "lab",
+  "boundedContext": "work"
+ },
+ "identifiedBy": {
+  "source": "state",
+  "field": "id"
+ },
+ "state": {
+  "type": "object",
+  "properties": {
+   "id": {
+    "type": "string"
+   },
+   "note": {
+    "type": "string"
+   },
+   "size": {
+    "type": "integer",
+    "default": 7
+   },
+   "extra": {}
+  },
+  "required": [
+   "id"
+  ]
+ }
+}
+---
+{
+ "apiVersion": "schema.esdm.io/core/v1",
+ "kind": "event",
+ "name": "item-added",
+ "scope": {
+  "domain": "lab",
+  "boundedContext": "work",
+  "aggregate": "item"
+ },
+ "data": {
+  "type": "object",
+  "properties": {
+   "id": {
+    "type": "string"
+   },
+   "note": {
+    "type": "string"
+   },
+   "size": {
+    "type": "integer",
+    "default": 7
+   },
+   "extra": {}
+  },
+  "required": [
+   "id"
+  ]
+ }
+}
+---
+{
+ "apiVersion": "schema.esdm.io/core/v1",
+ "kind": "command",
+ "name": "add-item",
+ "scope": {
+  "domain": "lab",
+  "boundedContext": "work",
+  "aggregate": "item"
+ },
+ "data": {
+  "type": "object",
+  "properties": {
+   "id": {
+    "type": "string"
+   },
+   "note": {
+    "type": "string"
+   },
+   "size": {
+    "type": "integer",
+    "default": 7
+   },
+   "extra": {}
+  },
+  "required": [
+   "id"
+  ]
+ },
+ "publishes": [
+  "item-added"
+ ]
+}
+---
+{
+ "apiVersion": "schema.esdm.io/core/v1",
+ "kind": "aggregate",
+ "name": "copy",
+ "scope": {
+  "domain": "lab",
+  "boundedContext": "work"
+ },
+ "identifiedBy": {
+  "source": "state",
+  "field": "id"
+ },
+ "state": {
+  "type": "object",
+  "properties": {
+   "id": {
+    "type": "string"
+   },
+   "note": {
+    "type": "string"
+   },
+   "extra": {}
+  },
+  "required": [
+   "id"
+  ]
+ }
+}
+---
+{
+ "apiVersion": "schema.esdm.io/core/v1",
+ "kind": "event",
+ "name": "copy-added",
+ "scope": {
+  "domain": "lab",
+  "boundedContext": "work",
+  "aggregate": "copy"
+ },
+ "data": {
+  "type": "object",
+  "properties": {
+   "id": {
+    "type": "string"
+   },
+   "note": {
+    "type": "string"
+   },
+   "extra": {}
+  },
+  "required": [
+   "id"
+  ]
+ }
+}
+---
+{
+ "apiVersion": "schema.esdm.io/core/v1",
+ "kind": "command",
+ "name": "add-copy",
+ "scope": {
+  "domain": "lab",
+  "boundedContext": "work",
+  "aggregate": "copy"
+ },
+ "data": {
+  "type": "object",
+  "properties": {
+   "id": {
+    "type": "string"
+   },
+   "note": {
+    "type": "string"
+   },
+   "extra": {}
+  },
+  "required": [
+   "id"
+  ]
+ },
+ "publishes": [
+  "copy-added"
+ ]
+}
+---
+{
+ "apiVersion": "schema.esdm.io/core/v1",
+ "kind": "policy",
+ "name": "copy-item",
+ "scope": {
+  "domain": "lab"
+ },
+ "deliveryGuarantee": "at-least-once",
+ "idempotency": {
+  "owner": "self",
+  "strategy": "x"
+ },
+ "handles": [
+  {
+   "boundedContext": "work",
+   "aggregate": "item",
+   "event": "item-added"
+  }
+ ],
+ "emits": [
+  {
+   "boundedContext": "work",
+   "aggregate": "copy",
+   "command": "add-copy"
+  }
+ ],
+ "metadata": {
+  "annotations": {
+   "esdm-extensions.io/mapping": "{ id: id, note: note, extra: extra }"
+  }
+ }
+}
+---
+{
+ "apiVersion": "schema.esdm.io/core/v1",
+ "kind": "process-manager",
+ "name": "copies",
+ "scope": {
+  "domain": "lab"
+ },
+ "deliveryGuarantee": "at-least-once",
+ "idempotency": {
+  "owner": "self",
+  "strategy": "x"
+ },
+ "correlatedBy": {
+  "source": "event-field",
+  "field": "id"
+ },
+ "state": {
+  "type": "object",
+  "properties": {
+   "id": {
+    "type": "string"
+   },
+   "note": {
+    "type": "string"
+   }
+  }
+ },
+ "startsWhen": [
+  {
+   "boundedContext": "work",
+   "aggregate": "item",
+   "event": "item-added"
+  }
+ ],
+ "endsWhen": [
+  {
+   "name": "over",
+   "condition": "state.note = \"over\""
+  }
+ ],
+ "reactions": [
+  {
+   "when": {
+    "boundedContext": "work",
+    "aggregate": "item",
+    "event": "item-added"
+   },
+   "rule": "{ set: { note: event.note }, emit: { \"add-copy\": { id: event.id, note: state.note, extra: state.note } } }",
+   "emits": [
+    {
+     "boundedContext": "work",
+     "aggregate": "copy",
+     "command": "add-copy"
+    }
+   ]
+  }
+ ],
+ "metadata": {
+  "annotations": {
+   "esdm-extensions.io/lang": "feel"
+  }
+ }
+}

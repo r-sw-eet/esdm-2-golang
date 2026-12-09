@@ -1,0 +1,621 @@
+package main
+
+// Rows of an older release get the derived fields of this one at boot (R7-7, R8-2, R12-2), on the search example.
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/event"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+
+	"__MODULE__/esdm"
+	"__MODULE__/listing"
+)
+
+const cwuRows = 1_250
+
+// cwuOlder are rows as an older release left them: the columns, a position, and none of the derived fields.
+func cwuOlder(count int) []any {
+	rows := make([]any, 0, count)
+	for i := range count {
+		id := fmt.Sprintf("c%06d", i)
+		rows = append(rows, bson.D{{Key: "_id", Value: id}, {Key: "id", Value: id}, {Key: "slug", Value: id}, {Key: "name", Value: "Ziegelei " + id},
+			{Key: "city", Value: "Olda"}, {Key: "district", Value: "ML"}, {Key: "branchCodes", Value: bson.A{"25"}}, {Key: "branchTitles", Value: bson.A{"Lager"}},
+			{Key: "description", Value: "Lohn"}, {Key: "lat", Value: int32(51)}, {Key: "lng", Value: int32(7)}, {Key: "listedOn", Value: "2026-01-01"},
+			{Key: "_position", Value: int64(1)}})
+	}
+	return rows
+}
+
+func cwuInsert(t *testing.T, db *mongo.Database, rows []any) {
+	t.Helper()
+	if _, err := listing.Companies.Rows(db).InsertMany(context.Background(), rows); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// cwuOlderApp is the app before its worker prepared anything, with older rows.
+func cwuOlderApp(t *testing.T, count int) *app {
+	t.Helper()
+	a := cwApp(t, false)
+	cwuInsert(t, a.db(), cwuOlder(count))
+	return a
+}
+
+func cwuLacking(t *testing.T, db *mongo.Database) int64 {
+	t.Helper()
+	n, err := listing.Companies.Rows(db).CountDocuments(context.Background(), bson.D{{Key: "_sort.name", Value: bson.D{{Key: "$exists", Value: false}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func cwuMark(t *testing.T, db *mongo.Database) bson.M {
+	t.Helper()
+	var mark bson.M
+	err := db.Collection(esdm.Marks).FindOne(context.Background(), bson.D{{Key: "_id", Value: "rm_companies"}}).Decode(&mark)
+	if err != nil && !errors.Is(err, mongo.ErrNoDocuments) {
+		t.Fatal(err)
+	}
+	return mark
+}
+
+func cwuDone(mark bson.M) bool {
+	_, upgrading := mark["upgrading"]
+	return mark["definition"] == listing.Companies.Definition && !upgrading
+}
+
+// cwuSeen is what a client of its own sent to the read store: the commands, and per collection the read rows that hold
+// a name.
+type cwuSeen struct {
+	mu       sync.Mutex
+	asked    map[int64]string
+	whole    map[string]int
+	commands []string
+}
+
+func (s *cwuSeen) rows(collection string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := s.whole[collection]
+	s.whole[collection] = 0
+	return n
+}
+
+func (s *cwuSeen) all() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.commands)
+}
+
+func cwuTarget(name string, command bson.Raw) string {
+	if name == "getMore" {
+		name = "collection"
+	}
+	collection, _ := command.Lookup(name).StringValueOK()
+	return collection
+}
+
+// cwuWatched is the read store through a client of its own that tells each command before it is sent.
+func cwuWatched(t *testing.T, tell func(name, collection string)) (*mongo.Database, *cwuSeen) {
+	t.Helper()
+	seen := &cwuSeen{asked: map[int64]string{}, whole: map[string]int{}}
+	monitor := &event.CommandMonitor{
+		Started: func(_ context.Context, e *event.CommandStartedEvent) {
+			collection := cwuTarget(e.CommandName, e.Command)
+			seen.mu.Lock()
+			seen.asked[e.RequestID] = collection
+			seen.commands = append(seen.commands, e.CommandName+" "+collection)
+			seen.mu.Unlock()
+			if tell != nil {
+				tell(e.CommandName, collection)
+			}
+		},
+		Succeeded: func(_ context.Context, e *event.CommandSucceededEvent) {
+			seen.mu.Lock()
+			defer seen.mu.Unlock()
+			collection := seen.asked[e.RequestID]
+			delete(seen.asked, e.RequestID)
+			for _, batch := range []string{"firstBatch", "nextBatch"} {
+				value, err := e.Reply.LookupErr("cursor", batch)
+				if err != nil {
+					continue
+				}
+				docs, _ := value.ArrayOK()
+				values, _ := docs.Values()
+				for _, v := range values {
+					if doc, ok := v.DocumentOK(); ok {
+						if _, err := doc.LookupErr("name"); err == nil {
+							seen.whole[collection]++
+						}
+					}
+				}
+			}
+		},
+		Failed: func(_ context.Context, e *event.CommandFailedEvent) {
+			seen.mu.Lock()
+			delete(seen.asked, e.RequestID)
+			seen.mu.Unlock()
+		},
+	}
+	s := settingsFromEnv()
+	client, err := mongo.Connect(options.Client().ApplyURI(s.mongoURL).SetMonitor(monitor))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Disconnect(context.Background()) })
+	return client.Database(s.mongoDB), seen
+}
+
+// cwuAsk is what the routes of the app answer to a GET.
+func cwuAsk(t *testing.T, a *app, path string) (int, map[string]any) {
+	t.Helper()
+	recorder := httptest.NewRecorder()
+	router(a).ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
+	var body map[string]any
+	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+		t.Fatalf("%s: %d %s", path, recorder.Code, recorder.Body.String())
+	}
+	return recorder.Code, body
+}
+
+// cwuIDs are the ids of the rows a query of the companies finds.
+func cwuIDs(t *testing.T, a *app, request string) []string {
+	t.Helper()
+	status, body := cwuAsk(t, a, "/listing/find-companies?"+request)
+	if status != http.StatusOK {
+		t.Fatalf("%s: %d %v", request, status, body)
+	}
+	var ids []string
+	items, _ := body["items"].([]any)
+	for _, item := range items {
+		row, _ := item.(map[string]any)
+		id, _ := row["id"].(string)
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+// blueprint-test: R8-2.matching-mark-reads-no-rows
+func TestUpgradeMatchingMarkReadsNoRows(t *testing.T) {
+	a := cwuOlderApp(t, cwuRows)
+	db, seen := cwuWatched(t, nil)
+	ctx := context.Background()
+	if err := listing.Companies.Upgrade(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	if read, lacking := seen.rows("rm_companies"), cwuLacking(t, a.db()); read != cwuRows || lacking != 0 {
+		t.Fatalf("%d rows read, %d lack their fields", read, lacking)
+	}
+	if err := listing.Companies.Upgrade(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	if read := seen.rows("rm_companies"); read != 0 {
+		t.Fatalf("%d rows read under a matching mark", read)
+	}
+	if mark := cwuMark(t, a.db()); !cwuDone(mark) {
+		t.Fatalf("mark %v", mark)
+	}
+}
+
+// cwuLog collects what the app logs during the test.
+func cwuLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var log bytes.Buffer
+	var mu sync.Mutex
+	before := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(cwuLocked{&mu, &log}, nil)))
+	t.Cleanup(func() { slog.SetDefault(before) })
+	return &log
+}
+
+type cwuLocked struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (l cwuLocked) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+// blueprint-test: R8-2.interrupted-upgrade-goes-on
+func TestUpgradeInterruptedGoesOn(t *testing.T) {
+	log := cwuLog(t)
+	a := cwuOlderApp(t, cwuRows)
+	db, seen := cwuWatched(t, nil)
+	// Two updates begin the mark, then each batch is one of rows and one of the progress.
+	var writes atomic.Int64
+	esdm.SetUpgradeWrites(func() error {
+		if writes.Add(1) > 2+2*2 {
+			return errors.New("the connection is lost")
+		}
+		return nil
+	})
+	ctx := context.Background()
+	if err := listing.Companies.Upgrade(ctx, db); err == nil {
+		t.Fatal("it passed")
+	}
+	esdm.SetUpgradeWrites(func() error { return nil })
+	if lacking := cwuLacking(t, a.db()); lacking != 250 {
+		t.Fatalf("%d rows lack their fields", lacking)
+	}
+	if mark := cwuMark(t, a.db()); mark["definition"] != nil {
+		t.Fatalf("mark %v", mark)
+	}
+	seen.rows("rm_companies")
+	if err := listing.Companies.Upgrade(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	if read := seen.rows("rm_companies"); read != 250 {
+		t.Fatalf("%d rows read again", read)
+	}
+	if lacking := cwuLacking(t, a.db()); lacking != 0 {
+		t.Fatalf("%d rows lack their fields", lacking)
+	}
+	if mark := cwuMark(t, a.db()); !cwuDone(mark) {
+		t.Fatalf("mark %v", mark)
+	}
+	told := 0
+	for _, line := range strings.Split(log.String(), "\n") {
+		if strings.Contains(line, "level=INFO") && strings.Contains(line, "rm_companies") {
+			told++
+		}
+	}
+	if told <= 1 {
+		t.Fatalf("the progress is not told:\n%s", log)
+	}
+}
+
+// blueprint-test: R8-2.other-definition-is-upgraded
+func TestUpgradeOtherDefinitionIsUpgraded(t *testing.T) {
+	a := cwApp(t, false)
+	ctx := context.Background()
+	other := bson.D{{Key: "_sort", Value: bson.D{{Key: "name", Value: "other"}}},
+		{Key: "_words", Value: bson.D{{Key: "name", Value: bson.A{"other"}}, {Key: "branchTitles", Value: bson.A{}}, {Key: "city", Value: bson.A{}}, {Key: "description", Value: bson.A{}}}},
+		{Key: "_second", Value: bson.D{}}}
+	var rows []any
+	for _, row := range cwuOlder(3) {
+		rows = append(rows, append(row.(bson.D), other...))
+	}
+	cwuInsert(t, a.db(), rows)
+	begun := bson.D{{Key: "_id", Value: "rm_companies"}, {Key: "definition", Value: "older"},
+		{Key: "upgrading", Value: bson.D{{Key: "definition", Value: "another"}, {Key: "after", Value: "c000002"}}}}
+	if _, err := a.db().Collection(esdm.Marks).InsertOne(ctx, begun); err != nil {
+		t.Fatal(err)
+	}
+	if refused := prepare(ctx, a); refused != nil {
+		t.Fatal(refused.message)
+	}
+	if n, err := listing.Companies.Rows(a.db()).CountDocuments(ctx, bson.D{{Key: "_sort.name", Value: "other"}}); err != nil || n != 0 {
+		t.Fatalf("%d rows keep the other fields (%v)", n, err)
+	}
+	if ids := cwuIDs(t, a, "q=ziegelei"); !slices.Equal(ids, []string{"c000000", "c000001", "c000002"}) {
+		t.Fatalf("found %v", ids)
+	}
+	if mark := cwuMark(t, a.db()); !cwuDone(mark) {
+		t.Fatalf("mark %v", mark)
+	}
+}
+
+// blueprint-test: R8-2.row-written-meanwhile-is-kept
+func TestUpgradeRowWrittenMeanwhileIsKept(t *testing.T) {
+	a := cwuOlderApp(t, 3)
+	ctx := context.Background()
+	var written atomic.Bool
+	db, _ := cwuWatched(t, func(name, collection string) {
+		if name != "update" || collection != "rm_companies" || written.Swap(true) {
+			return
+		}
+		data := `{"id":"c000000","slug":"c000000","name":"Hammerwerk","city":"Olda","district":"ML","branchCodes":["25"],"branchTitles":["Lager"],` +
+			`"description":"Lohn","lat":51,"lng":7,"listedOn":"2026-01-01"}`
+		if err := listing.ProjectCompanies(ctx, a.db(), cwEvent(9, "directory.company.listed", "/company/c000000", data)); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := listing.Companies.Upgrade(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	if !written.Load() {
+		t.Fatal("no row was written during the upgrade")
+	}
+	var row bson.M
+	if err := listing.Companies.Rows(a.db()).FindOne(ctx, bson.D{{Key: "_id", Value: "c000000"}}).Decode(&row); err != nil {
+		t.Fatal(err)
+	}
+	if row["name"] != "Hammerwerk" || row["_position"] != int64(9) {
+		t.Fatalf("row %v", row)
+	}
+	words, _ := row["_words"].(bson.D)
+	var named any
+	for _, e := range words {
+		if e.Key == "name" {
+			named = e.Value
+		}
+	}
+	if fmt.Sprint(named) != "[hammerwerk]" {
+		t.Fatalf("words %v", words)
+	}
+	copies, _ := row["_sort"].(bson.D)
+	if fmt.Sprint(copies) == "[]" || !strings.Contains(fmt.Sprint(copies[0].Value), "hammerwerk") {
+		t.Fatalf("copies %v", copies)
+	}
+	if lacking := cwuLacking(t, a.db()); lacking != 0 {
+		t.Fatalf("%d rows lack their fields", lacking)
+	}
+}
+
+// blueprint-test: R8-2.two-workers-upgrade-at-once
+func TestUpgradeTwoWorkersAtOnce(t *testing.T) {
+	a := cwuOlderApp(t, cwuRows)
+	another, _ := cwuWatched(t, nil)
+	ctx := context.Background()
+	var both sync.WaitGroup
+	errs := make([]error, 2)
+	for i, db := range []*mongo.Database{a.db(), another} {
+		both.Go(func() { errs[i] = listing.Companies.Upgrade(ctx, db) })
+	}
+	both.Wait()
+	if err := errors.Join(errs...); err != nil {
+		t.Fatal(err)
+	}
+	if lacking := cwuLacking(t, a.db()); lacking != 0 {
+		t.Fatalf("%d rows lack their fields", lacking)
+	}
+	if mark := cwuMark(t, a.db()); !cwuDone(mark) {
+		t.Fatalf("mark %v", mark)
+	}
+}
+
+// blueprint-test: R12-2.upgrade-of-large-rows-ends
+func TestUpgradeOfLargeRowsEnds(t *testing.T) {
+	a := cwApp(t, false)
+	ctx := context.Background()
+	large := make([]string, 24_998)
+	for i := range large {
+		large[i] = fmt.Sprintf("lagerplatz%05d", i)
+	}
+	text := strings.Join(large, " ")
+	rows := cwuOlder(60)
+	for i, row := range rows {
+		doc := row.(bson.D)
+		for j := range doc {
+			if doc[j].Key == "description" {
+				doc[j].Value = fmt.Sprintf("%s kennwort%d", text, i)
+			}
+		}
+	}
+	cwuInsert(t, a.db(), rows)
+	var longest atomic.Int64
+	turning, stop := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(turning)
+		for {
+			from := time.Now()
+			select {
+			case <-stop:
+				return
+			case <-time.After(100 * time.Millisecond):
+			}
+			if took := int64(time.Since(from)); took > longest.Load() {
+				longest.Store(took)
+			}
+		}
+	}()
+	var derived, first atomic.Int64
+	esdm.SetUpgradeOf(func(d *esdm.Derived, row *esdm.Object) *esdm.Object {
+		derived.Add(1)
+		return d.Reindex(row)
+	})
+	t.Cleanup(func() { esdm.SetUpgradeOf((*esdm.Derived).Reindex) })
+	db, _ := cwuWatched(t, func(name, collection string) {
+		if name == "update" && collection == "rm_companies" {
+			first.CompareAndSwap(0, derived.Load())
+		}
+	})
+	if err := listing.Companies.Upgrade(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	if n := first.Load(); n < 1 || n >= 60 || derived.Load() != 60 {
+		t.Fatalf("%d rows were derived before the first write, %d in all", n, derived.Load())
+	}
+	time.Sleep(200 * time.Millisecond)
+	close(stop)
+	<-turning
+	size := mongo.Pipeline{{{Key: "$group", Value: bson.D{{Key: "_id", Value: nil}, {Key: "bytes", Value: bson.D{{Key: "$sum", Value: bson.D{{Key: "$bsonSize", Value: "$_words"}}}}}}}}}
+	cursor, err := listing.Companies.Rows(a.db()).Aggregate(ctx, size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sizes []bson.M
+	if err := cursor.All(ctx, &sizes); err != nil {
+		t.Fatal(err)
+	}
+	if bytes, _ := esdm.Integer(sizes[0]["bytes"]); bytes <= 16*1_048_576 {
+		t.Fatalf("the words hold %d bytes", bytes)
+	}
+	if lacking := cwuLacking(t, a.db()); lacking != 0 {
+		t.Fatalf("%d rows lack their fields", lacking)
+	}
+	if mark := cwuMark(t, a.db()); !cwuDone(mark) {
+		t.Fatalf("mark %v", mark)
+	}
+	if refused := prepare(ctx, a); refused != nil {
+		t.Fatal(refused.message)
+	}
+	if ids := cwuIDs(t, a, "q=kennwort59"); len(ids) == 0 || ids[0] != "c000059" {
+		t.Fatalf("found %v", ids)
+	}
+	// A worker whose loop stands still for so long ends itself.
+	if took := time.Duration(longest.Load()); took >= standsStill {
+		t.Fatalf("the loop stood still for %s", took)
+	}
+}
+
+// cwuPlain is a value of the read store as plain JSON, its documents without an order of their fields.
+func cwuPlain(t *testing.T, value any) any {
+	t.Helper()
+	text, err := bson.MarshalExtJSON(bson.M{"v": value}, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(text, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out["v"]
+}
+
+// cwuState is what the read store holds of both read models, and what the app answers from it.
+func cwuState(t *testing.T, a *app) string {
+	t.Helper()
+	ctx := context.Background()
+	var all []any
+	for _, model := range []*esdm.ReadModel{listing.Companies, listing.CompaniesTuned} {
+		rows := cwRows(t, a.db(), model.Collection)
+		specs, err := model.Rows(a.db()).Indexes().List(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var indexes []bson.M
+		if err := specs.All(ctx, &indexes); err != nil {
+			t.Fatal(err)
+		}
+		var keys []string
+		for _, index := range indexes {
+			key, _ := json.Marshal(cwuPlain(t, index["key"]))
+			keys = append(keys, string(key))
+		}
+		slices.Sort(keys)
+		found, err := esdm.VocabularyOf(a.db(), model).Find(ctx, bson.D{{Key: "_id", Value: bson.D{{Key: "$type", Value: "string"}}}},
+			options.Find().SetSort(bson.D{{Key: "_id", Value: 1}}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var words []bson.M
+		if err := found.All(ctx, &words); err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) != 3 || len(keys) < 2 || len(words) == 0 {
+			t.Fatalf("%s: %d rows, indexes %v, %d words", model.Collection, len(rows), keys, len(words))
+		}
+		all = append(all, map[string]any{"rows": cwuPlain(t, rows), "indexes": keys, "words": cwuPlain(t, words)})
+	}
+	for _, ask := range []struct {
+		query, request string
+		found          float64
+	}{
+		{"find-companies", "q=hammerwerk", 1},
+		{"find-companies", "q=glasblaser", 1},
+		{"find-companies", "q=ziegelei", 1},
+		{"find-companies", "sort=name", 3},
+		{"find-companies-tuned", "q=ziegeleien", 1},
+	} {
+		status, body := cwuAsk(t, a, "/listing/"+ask.query+"?"+ask.request)
+		if status != http.StatusOK || body["total"] != ask.found {
+			t.Fatalf("%s?%s: %d %v", ask.query, ask.request, status, body)
+		}
+		all = append(all, body)
+	}
+	text, err := json.Marshal(all)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(text)
+}
+
+// blueprint-test: R7-7.older-rows-are-upgraded-at-boot
+func TestUpgradeOlderRowsAtBoot(t *testing.T) {
+	a := cwApp(t, true)
+	ctx := context.Background()
+	for i, name := range []string{"Ziegelei", "Hammerwerk", "Glasbläser"} {
+		id := fmt.Sprintf("c%d", i)
+		data := fmt.Sprintf(`{"id":%q,"slug":%q,"name":%q,"city":"Olda","district":"ML","branchCodes":["25"],"branchTitles":["Lager"],"description":"Lohn",`+
+			`"lat":51,"lng":7,"listedOn":"2026-01-01"}`, id, id, name)
+		event := cwEvent(int64(i+1), "directory.company.listed", "/company/"+id, data)
+		if err := listing.ProjectCompanies(ctx, a.db(), event); err != nil {
+			t.Fatal(err)
+		}
+		if err := listing.ProjectCompaniesTuned(ctx, a.db(), event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := cwuState(t, a)
+	for _, model := range []*esdm.ReadModel{listing.Companies, listing.CompaniesTuned} {
+		rows := model.Rows(a.db())
+		unset := bson.D{{Key: "$unset", Value: bson.D{{Key: "_sort", Value: ""}, {Key: "_words", Value: ""}, {Key: "_second", Value: ""}}}}
+		if _, err := rows.UpdateMany(ctx, bson.D{}, unset); err != nil {
+			t.Fatal(err)
+		}
+		var row bson.D
+		if err := rows.FindOne(ctx, bson.D{}).Decode(&row); err != nil {
+			t.Fatal(err)
+		}
+		var hidden []string
+		for _, e := range row {
+			if strings.HasPrefix(e.Key, "_") {
+				hidden = append(hidden, e.Key)
+			}
+		}
+		if !slices.Equal(hidden, []string{"_id", "_position"}) {
+			t.Fatalf("left %v", hidden)
+		}
+		if err := rows.Indexes().DropAll(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := esdm.VocabularyOf(a.db(), model).Drop(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.db().Collection(esdm.Marks).Drop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	boot := func() (*app, *cwuSeen) {
+		db, seen := cwuWatched(t, nil)
+		b, refused := stores(settingsFromEnv())
+		if refused != nil {
+			t.Fatal(refused.message)
+		}
+		own := b.read.DB
+		t.Cleanup(func() { _ = own.Client().Disconnect(context.Background()) })
+		b.read.DB = db
+		if err := indexes(ctx, b); err != nil {
+			t.Fatal(err)
+		}
+		if refused := prepare(ctx, b); refused != nil {
+			t.Fatal(refused.message)
+		}
+		return b, seen
+	}
+	first, _ := boot()
+	if after := cwuState(t, first); after != before {
+		t.Fatalf("first boot:\n%s\nbefore:\n%s", after, before)
+	}
+	second, seen := boot()
+	for _, command := range seen.all() {
+		name, collection, _ := strings.Cut(command, " ")
+		if slices.Contains([]string{"insert", "update", "delete", "findAndModify"}, name) && strings.HasPrefix(collection, "rm_") {
+			t.Fatalf("the second boot wrote: %v", seen.all())
+		}
+	}
+	if after := cwuState(t, second); after != before {
+		t.Fatalf("second boot:\n%s\nbefore:\n%s", after, before)
+	}
+}

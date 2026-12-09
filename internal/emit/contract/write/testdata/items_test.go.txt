@@ -1,0 +1,50 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"testing"
+
+	"__MODULE__/esdm"
+	"__MODULE__/work"
+)
+
+func TestAbsentOptionalFieldIsNotStated(t *testing.T) {
+	db := cwApp(t, true).db()
+	ctx := context.Background()
+	given := [][2]string{{"added", `{"id":"i1"}`}, {"changed", `{"id":"i1","note":"a","size":3,"extra":"x"}`}, {"changed", `{"id":"i1"}`}, {"changed", `{"id":"i1","extra":null}`}}
+	want := []string{"[<nil> 7 <nil>]", "[a 3 x]", "[a 3 x]", "[a 3 <nil>]"}
+	var stored []work.ItemEvent
+	for i, g := range given {
+		ty := "lab.item.item-" + g[0]
+		data, err := esdm.ParseJSON([]byte(g[1]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoded, ok := work.DecodeItem(ty, data)
+		if !ok {
+			t.Fatalf("%s is no event", ty)
+		}
+		stored = append(stored, decoded)
+		if err := work.ProjectItems(ctx, db, cwEvent(int64(i+1), ty, "/item/i1", g[1])); err != nil {
+			t.Fatal(err)
+		}
+		rows := cwRows(t, db, work.Items.Collection)
+		if len(rows) != 1 {
+			t.Fatalf("rows %v", rows)
+		}
+		row := fmt.Sprint([]any{rows[0]["note"], rows[0]["size"], rows[0]["extra"]})
+		state := work.Fold("i1", stored)
+		folded := fmt.Sprint([]any{deref(state.Note), deref(state.Size), deref(state.Extra)})
+		if row != want[i] || folded != want[i] {
+			t.Errorf("after %s %s: row %s, state %s, want %s", g[0], g[1], row, folded, want[i])
+		}
+	}
+}
+
+func deref[T any](p *T) any {
+	if p == nil {
+		return nil
+	}
+	return *p
+}

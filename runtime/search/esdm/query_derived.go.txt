@@ -1,0 +1,342 @@
+package esdm
+
+import (
+	"context"
+	"encoding/json"
+	"log/slog"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+)
+
+const (
+	// UpgradeBatch are the rows of one batch of an upgrade.
+	UpgradeBatch = 500
+	// bulkBytes are the bytes of updates in one request; a command takes 16 MB.
+	bulkBytes = 7 * 1_048_576
+)
+
+// upgradeOf derives the fields of a row an upgrade looks at, and upgradeWrites runs before each of its writes: seams a
+// test may replace.
+var (
+	upgradeOf     = (*Derived).Reindex
+	upgradeWrites = func() error { return nil }
+)
+
+// Derived are the fields of a read model that its queries sort or search by, computed from a row whenever it is
+// written: the sort copies under `_sort` (0008 section 4) and, on a search index, the words under `_words` and
+// `_second` (0009 section 2).
+type Derived struct {
+	Model *ReadModel
+	// Sorted are the text fields some query sorts by, over every query of the read model.
+	Sorted []string
+	// Search is the search index of the read model, nil for a plain one.
+	Search *SearchSpec
+}
+
+// Reindex is M14 `reindex`: the derived fields of a whole row.
+func (d *Derived) Reindex(row *Object) *Object {
+	out := Reindex(row, d.Sorted)
+	if d.Search != nil {
+		words, second := d.Search.Index(row)
+		out.Set("_words", words)
+		out.Set("_second", second)
+	}
+	return out
+}
+
+// Upsert is M13 `upsert` with the derived fields of the row.
+func (d *Derived) Upsert(ctx context.Context, db *mongo.Database, key any, row *Object, position int64) error {
+	fields := d.Reindex(row)
+	for _, name := range fields.Keys() {
+		row.Set(name, fields.At(name))
+	}
+	return d.written(ctx, db, key, func() error { return Upsert(ctx, db, d.Model, key, row, position) })
+}
+
+// Update is some columns of an existing row, and then the fields derived from the whole row.
+func (d *Derived) Update(ctx context.Context, db *mongo.Database, key any, set *Object, position int64) error {
+	return d.written(ctx, db, key, func() error {
+		if err := Update(ctx, db, d.Model, key, set, position); err != nil {
+			return err
+		}
+		return d.rederive(ctx, db, key)
+	})
+}
+
+// Delete is M13 `delete`; on a search index the words only the row held leave the vocabulary.
+func (d *Derived) Delete(ctx context.Context, db *mongo.Database, key any, position int64) error {
+	return d.written(ctx, db, key, func() error { return Delete(ctx, db, d.Model, key, position) })
+}
+
+func (d *Derived) written(ctx context.Context, db *mongo.Database, key any, write func() error) error {
+	if d.Search == nil {
+		return write()
+	}
+	return writeWords(ctx, db, d, key, write)
+}
+
+// rederive sets the derived fields of the row as it is now. Also for an event handled again: the attempt before may
+// have ended between the two writes.
+func (d *Derived) rederive(ctx context.Context, db *mongo.Database, key any) error {
+	doc, err := one(ctx, d.Model.Rows(db), bson.D{{Key: "_id", Value: key}}, nil)
+	if err != nil || doc == nil {
+		return err
+	}
+	row, _ := FromBSON(doc).(*Object)
+	fields := d.Reindex(row)
+	if follows(row, fields) {
+		return nil
+	}
+	call, cancel := Answered(ctx)
+	defer cancel()
+	_, err = d.Model.Rows(db).UpdateOne(call, unchanged(doc), bson.D{{Key: "$set", Value: Doc(fields)}})
+	return err
+}
+
+// follows tells whether a stored row has these derived fields already.
+func follows(row, fields *Object) bool {
+	for _, part := range fields.Keys() {
+		if !Same(row.At(part), fields.At(part)) {
+			return false
+		}
+	}
+	return true
+}
+
+// unchanged is the row in the version it was read in: a newer write moved its position.
+func unchanged(doc bson.D) bson.D {
+	return bson.D{{Key: "_id", Value: Field(doc, "_id")}, {Key: positionField, Value: Field(doc, positionField)}}
+}
+
+// Upgrade gives every row the derived fields of this release, unless the mark of the collection says they have them.
+// It goes on where an upgrade before it stopped; two workers may do it at once.
+func (d *Derived) Upgrade(ctx context.Context, db *mongo.Database) error {
+	marks, id, definition := db.Collection(Marks), d.Model.Collection, d.Model.Definition
+	byID := bson.D{{Key: "_id", Value: id}}
+	mark, err := one(ctx, marks, byID, nil)
+	if err != nil {
+		return err
+	}
+	if mark != nil && Field(mark, "definition") == definition {
+		return d.settle(ctx, db)
+	}
+	fresh := bson.D{{Key: "definition", Value: definition}, {Key: "after", Value: nil}}
+	started := bson.D{{Key: "$setOnInsert", Value: bson.D{{Key: "upgrading", Value: fresh}}}}
+	if err := markWrite(ctx, marks, byID, started, true); err != nil && !DuplicateKey(err) {
+		return err
+	}
+	other := bson.D{{Key: "_id", Value: id}, {Key: "upgrading.definition", Value: bson.D{{Key: "$ne", Value: definition}}}}
+	if err := markWrite(ctx, marks, other, bson.D{{Key: "$set", Value: bson.D{{Key: "upgrading", Value: fresh}}}}, false); err != nil {
+		return err
+	}
+	if mark, err = one(ctx, marks, byID, nil); err != nil {
+		return err
+	}
+	var after any
+	if upgrading, ok := Field(mark, "upgrading").(bson.D); ok {
+		after = Field(upgrading, "after")
+	}
+	ours := bson.D{{Key: "_id", Value: id}, {Key: "upgrading.definition", Value: definition}}
+	rows, seen := d.Model.Rows(db), 0
+	slog.Info("upgrade of the rows starts", "collection", id, "definition", definition, "after", after)
+	for {
+		looked, last, err := d.upgradeBatch(ctx, rows, after)
+		if err != nil {
+			return err
+		}
+		seen += looked
+		if looked < UpgradeBatch {
+			break
+		}
+		after = last
+		if err := markWrite(ctx, marks, ours, bson.D{{Key: "$max", Value: bson.D{{Key: "upgrading.after", Value: after}}}}, false); err != nil {
+			return err
+		}
+		if seen%(20*UpgradeBatch) == 0 {
+			slog.Info("rows looked at", "collection", id, "seen", seen)
+		}
+	}
+	if err := d.settle(ctx, db); err != nil {
+		return err
+	}
+	// Another release that upgrades to its own definition keeps its progress.
+	done := bson.D{{Key: "$set", Value: bson.D{{Key: "definition", Value: definition}}}, {Key: "$unset", Value: bson.D{{Key: "upgrading", Value: ""}}}}
+	if err := markWrite(ctx, marks, ours, done, false); err != nil {
+		return err
+	}
+	slog.Info("upgrade done", "collection", id, "seen", seen)
+	return nil
+}
+
+// upgradeBatch gives the rows of one batch after `after` their derived fields: how many it looked at, and the last key.
+func (d *Derived) upgradeBatch(ctx context.Context, rows *mongo.Collection, after any) (int, any, error) {
+	rest := bson.D{}
+	if after != nil {
+		rest = bson.D{{Key: "_id", Value: bson.D{{Key: "$gt", Value: after}}}}
+	}
+	call, cancel := Answered(ctx)
+	cursor, err := rows.Find(call, rest, options.Find().SetSort(bson.D{{Key: "_id", Value: 1}}).SetLimit(UpgradeBatch).SetBatchSize(UpgradeBatch))
+	cancel()
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() { _ = cursor.Close(context.Background()) }()
+	requests := upgradeRequests{rows: rows}
+	looked, last := 0, any(nil)
+	for {
+		call, cancel := Answered(ctx)
+		more := cursor.Next(call)
+		cancel()
+		if !more {
+			break
+		}
+		var doc bson.D
+		if err := cursor.Decode(&doc); err != nil {
+			return 0, nil, err
+		}
+		row, _ := FromBSON(doc).(*Object)
+		fields := upgradeOf(d, row)
+		if !follows(row, fields) {
+			// A row that a projection wrote since the read has its derived fields already.
+			if err := requests.add(ctx, unchanged(doc), bson.D{{Key: "$set", Value: Doc(fields)}}); err != nil {
+				return 0, nil, err
+			}
+		}
+		looked++
+		last = Field(doc, "_id")
+	}
+	if err := cursor.Err(); err != nil {
+		return 0, nil, err
+	}
+	return looked, last, requests.flush(ctx)
+}
+
+// settle is what is done at every start of the worker, before the mark is set: the vocabulary follows the rows.
+func (d *Derived) settle(ctx context.Context, db *mongo.Database) error {
+	if d.Search == nil {
+		return nil
+	}
+	return ReconcileWords(ctx, db, d)
+}
+
+func markWrite(ctx context.Context, marks *mongo.Collection, filter, update bson.D, upsert bool) error {
+	if err := upgradeWrites(); err != nil {
+		return err
+	}
+	call, cancel := Answered(ctx)
+	defer cancel()
+	_, err := marks.UpdateOne(call, filter, update, options.UpdateOne().SetUpsert(upsert))
+	return err
+}
+
+// upgradeRequests are updates that go out as soon as they fill a request, so never more than one request of them is
+// held.
+type upgradeRequests struct {
+	rows *mongo.Collection
+	part []mongo.WriteModel
+	size int
+}
+
+func (r *upgradeRequests) add(ctx context.Context, filter, update bson.D) error {
+	bytes, _ := bson.Marshal(bson.D{{Key: "q", Value: filter}, {Key: "u", Value: update}})
+	if r.size+len(bytes) > bulkBytes {
+		if err := r.flush(ctx); err != nil {
+			return err
+		}
+	}
+	r.size += len(bytes)
+	r.part = append(r.part, mongo.NewUpdateOneModel().SetFilter(filter).SetUpdate(update))
+	return nil
+}
+
+func (r *upgradeRequests) flush(ctx context.Context) error {
+	part := r.part
+	r.part, r.size = nil, 0
+	if len(part) == 0 {
+		return nil
+	}
+	if err := upgradeWrites(); err != nil {
+		return err
+	}
+	call, cancel := Answered(ctx)
+	defer cancel()
+	_, err := r.rows.BulkWrite(call, part, options.BulkWrite().SetOrdered(false))
+	return err
+}
+
+// FeelHolds is a FEEL comparison of a parameter with a literal: true, false or null (0002), as a selector of 0008
+// section 2 sees it.
+func FeelHolds(op string, left, right any) any {
+	plain := func(value any) any {
+		if n, ok := value.(json.Number); ok {
+			return float(n)
+		}
+		return value
+	}
+	l, r := plain(left), plain(right)
+	if op == "=" || op == "!=" {
+		var equal any
+		switch {
+		case l == nil || r == nil:
+			equal = l == nil && r == nil
+		case feelKind(l) != feelKind(r):
+			return nil
+		default:
+			equal = l == r
+		}
+		if op == "!=" {
+			return !equal.(bool)
+		}
+		return equal
+	}
+	order := 0
+	switch a := l.(type) {
+	case float64:
+		b, ok := r.(float64)
+		if !ok {
+			return nil
+		}
+		switch {
+		case a < b:
+			order = -1
+		case a > b:
+			order = 1
+		}
+	case string:
+		b, ok := r.(string)
+		if !ok {
+			return nil
+		}
+		switch {
+		case a < b:
+			order = -1
+		case a > b:
+			order = 1
+		}
+	default:
+		return nil
+	}
+	switch op {
+	case "<":
+		return order < 0
+	case "<=":
+		return order <= 0
+	case ">":
+		return order > 0
+	}
+	return order >= 0
+}
+
+func feelKind(value any) string {
+	switch value.(type) {
+	case float64:
+		return "number"
+	case string:
+		return "string"
+	case bool:
+		return "boolean"
+	}
+	return "other"
+}

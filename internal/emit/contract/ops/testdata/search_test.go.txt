@@ -1,0 +1,342 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
+
+	"__MODULE__/esdm"
+	"__MODULE__/listing"
+)
+
+// Large rows and words, a worker that is silent or held at boot, a boot that fails, and a read store that is gone.
+
+// company is a listed company with a description of so many characters.
+func company(n int, description string) map[string]any {
+	return map[string]any{"id": fmt.Sprintf("c%03d", n), "slug": fmt.Sprintf("c%03d", n), "name": fmt.Sprintf("Firma %03d", n), "city": "Olda",
+		"district": "ML", "branchCodes": []any{"25"}, "branchTitles": []any{"Lager"}, "description": description,
+		"lat": 51.0 + float64(n)/1000, "lng": -13.0, "listedOn": "2026-01-01"}
+}
+
+// project writes the row of the company as the projection does, from an event that is never stored.
+func (x *kitApp) project(position int, payload map[string]any) {
+	x.t.Helper()
+	data, _ := json.Marshal(map[string]any{"payload": payload})
+	event := esdm.StoredEvent{ID: fmt.Sprint(position), Type: "directory.company.listed", Subject: "/company/" + payload["id"].(string), Data: data}
+	if err := listing.ProjectCompanies(context.Background(), x.db(), event); err != nil {
+		x.t.Fatal(err)
+	}
+}
+
+func TestPageOfLargeRowsAnswers(t *testing.T) {
+	const count, size = 5, 4 * 1_048_576
+	x := ready(t)
+	for n := range count {
+		x.project(n+1, company(n, "x"))
+	}
+	rows := x.db().Collection("rm_companies")
+	for n := range count {
+		set := bson.D{{Key: "$set", Value: bson.D{{Key: "description", Value: strings.Repeat("x", size)}}}}
+		if _, err := rows.UpdateOne(context.Background(), bson.D{{Key: "_id", Value: fmt.Sprintf("c%03d", n)}}, set); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids := func(from, to int) []string {
+		var out []string
+		for n := from; n < to; n++ {
+			out = append(out, fmt.Sprintf("c%03d", n))
+		}
+		return out
+	}
+	for _, c := range []struct {
+		query string
+		want  []string
+	}{{"pageSize=50", ids(0, count)}, {"pageSize=50&near=51,7&sort=distance", ids(0, count)}, {"pageSize=2&page=2", ids(2, 4)}} {
+		found := x.get("/listing/find-companies?" + c.query)
+		if found.status != 200 {
+			t.Fatalf("%s: %d %.300s", c.query, found.status, found.body)
+		}
+		body := found.json()
+		var got []string
+		for _, item := range body["items"].([]any) {
+			row := item.(map[string]any)
+			got = append(got, row["id"].(string))
+			if len(row["description"].(string)) != size {
+				t.Fatalf("%s: a description of %d", c.query, len(row["description"].(string)))
+			}
+		}
+		if body["total"] != float64(count) || !slices.Equal(got, c.want) {
+			t.Fatalf("%s: total %v, %v", c.query, body["total"], got)
+		}
+	}
+}
+
+// word is one of 100 words of a row, 1 000 letters long.
+func word(row, n int) string {
+	var digits strings.Builder
+	for _, c := range fmt.Sprintf("%05d", row*100+n) {
+		digits.WriteRune(c - '0' + 'a')
+	}
+	return digits.String() + strings.Repeat("w", 995)
+}
+
+func TestVocabularyAbove16MBStarts(t *testing.T) {
+	x := starting(t)
+	for row := range 200 {
+		words := make([]string, 100)
+		for n := range words {
+			words[n] = word(row, n)
+		}
+		x.project(row+1, company(row, strings.Join(words, " ")))
+	}
+	vocabulary := x.db().Collection("rm_companies_vocabulary")
+	long := func() int64 {
+		n, err := vocabulary.CountDocuments(context.Background(), bson.D{{Key: "_id", Value: bson.D{{Key: "$regex", Value: "w{995}$"}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if all := long(); all < 20_000 {
+		t.Fatalf("%d long words after the rows", all)
+	}
+	// Each worker is a new process, which makes the vocabulary equal to the rows before its first write.
+	for round := 1; round <= 2; round++ {
+		if _, err := vocabulary.DeleteMany(context.Background(), bson.D{}); err != nil {
+			t.Fatal(err)
+		}
+		x.put(fmt.Sprintf("/company/n%d", round), "directory.company.listed", company(900+round, "neu"))
+		head := x.head()
+		worker := startProcess(t, x.s, nil, "APP_ROLE=worker")
+		eventually(t, "the worker writes the new row", func() bool {
+			at := x.cursor("companies_1")
+			return at != nil && head != nil && *at == *head
+		}, 120*time.Second)
+		if worker.ended() {
+			t.Fatalf("round %d: the worker ended: %s", round, worker.text())
+		}
+		if all := long(); all < 20_000 {
+			t.Fatalf("round %d: %d long words", round, all)
+		}
+		_ = worker.command.Process.Kill()
+		<-worker.done
+	}
+}
+
+func TestThirdFailureAtBootEndsTheProcess(t *testing.T) {
+	x := starting(t)
+	validator := bson.D{{Key: "never", Value: bson.D{{Key: "$exists", Value: true}}}}
+	if err := x.db().CreateCollection(context.Background(), esdm.Subscriptions, options.CreateCollection().SetValidator(validator)); err != nil {
+		t.Fatal(err)
+	}
+	ended := runProcess(t, x.s, nil, "APP_ROLE=worker", "OPS_HEARTBEAT="+t.TempDir()+"/beat")
+	if ended.code != 1 || !strings.Contains(ended.log, "Document failed validation") || !strings.Contains(ended.log, "subscriptions") {
+		t.Fatalf("exit %d: %s", ended.code, ended.log)
+	}
+}
+
+func TestSilentWorkerIsDegraded(t *testing.T) {
+	x := ready(t)
+	beats := x.db().Collection(esdm.Heartbeats)
+	var last any
+	for _, c := range []struct {
+		ago  time.Duration
+		want string
+	}{{0, "OK"}, {50 * time.Second, "OK"}, {70 * time.Second, "DEGRADED"}} {
+		if c.ago > 0 {
+			at := time.Now().Add(-c.ago)
+			last = esdm.ISO(bson.NewDateTimeFromTime(at).Time())
+			replaced := bson.D{{Key: "at", Value: bson.NewDateTimeFromTime(at)}}
+			if _, err := beats.ReplaceOne(context.Background(), bson.D{{Key: "_id", Value: "worker"}}, replaced, options.Replace().SetUpsert(true)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		health := x.get("/health")
+		body := health.json()
+		status := body["status"].(map[string]any)
+		if health.status != 200 || status["worker"] != c.want || status["subscriptions"] != "OK" {
+			t.Fatalf("%s ago: %s", c.ago, health)
+		}
+		want := "[]"
+		if c.want == "DEGRADED" {
+			entry, _ := json.Marshal([]any{map[string]any{"id": "worker", "since": last, "error": "no heartbeat for 60 s"}})
+			want = string(entry)
+		}
+		if got, _ := json.Marshal(body["degraded"]); string(got) != want {
+			t.Fatalf("%s ago: degraded %s", c.ago, got)
+		}
+	}
+	status := x.ops("status")
+	body := status.json()
+	if status.code != 1 || body["status"].(map[string]any)["worker"] != "DEGRADED" || body["degraded"].([]any)[0].(map[string]any)["id"] != "worker" {
+		t.Fatalf("ops status: %d %s", status.code, status.out)
+	}
+}
+
+// The boot of this app has no upgrade of rows that takes time: the step it waits on is the placing of the subscriptions.
+func TestWorkerBeatsDuringTheUpgrade(t *testing.T) {
+	x := starting(t)
+	mongo := newProxy(t, strings.TrimPrefix(mongoBase(), "mongodb://"))
+	mongo.setRule(func(fromApp bool, part []byte) string {
+		if fromApp && bytes.Contains(part, []byte("subscriptions\x00")) {
+			return "stall"
+		}
+		return "pass"
+	})
+	behind := x.s
+	behind.mongoURL = "mongodb://" + mongo.address() + "/?appName=" + x.s.mongoDB
+	file := t.TempDir() + "/beat"
+	worker := startProcess(t, behind, nil, "APP_ROLE=worker", "OPS_HEARTBEAT="+file)
+	var seen []time.Time
+	from := time.Now()
+	for len(seen) < 3 {
+		if time.Since(from) > 60*time.Second || worker.ended() {
+			t.Fatalf("%d beats: %s", len(seen), worker.text())
+		}
+		if at := x.beatAt(); at != nil && (len(seen) == 0 || !seen[len(seen)-1].Equal(*at)) {
+			seen = append(seen, *at)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if alive := runProcess(t, x.s, []string{"ops", "status", "--alive"}, "OPS_HEARTBEAT="+file); alive.code != 0 {
+		t.Fatalf("alive: %d %s", alive.code, alive.log)
+	}
+	if placed, err := x.a.registry.Placed(context.Background()); err != nil || placed {
+		t.Fatalf("placed %v %v", placed, err)
+	}
+	mongo.noRule()
+	eventually(t, "the subscriptions are placed", func() bool {
+		placed, err := x.a.registry.Placed(context.Background())
+		return err == nil && placed
+	})
+	eventually(t, "every subscription runs", func() bool {
+		rows, err := x.a.registry.All(context.Background())
+		if err != nil || len(rows) == 0 {
+			return false
+		}
+		for _, row := range rows {
+			if row.State != "running" {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+// behindProxy is the app on a read store it reaches through a proxy.
+func behindProxy(t *testing.T, x *kitApp) (*proxy, *app) {
+	mongo := newProxy(t, strings.TrimPrefix(mongoBase(), "mongodb://"))
+	s := x.s
+	s.mongoURL = "mongodb://" + mongo.address() + "/?appName=" + x.s.mongoDB
+	a, refused := stores(s)
+	if refused != nil {
+		t.Fatal(refused.message)
+	}
+	t.Cleanup(func() {
+		a.registry.Stopping().End()
+		closeStore(a.store)
+		a.read.Close()
+	})
+	return mongo, a
+}
+
+func asked(a *app, path string) answer {
+	return serveOnce(router(a), httptest.NewRequest(http.MethodGet, path, nil))
+}
+
+func TestLostReadStoreAnswers503In5s(t *testing.T) {
+	x := ready(t)
+	mongo, a := behindProxy(t, x)
+	if found := asked(a, "/listing/find-companies"); found.status != 200 {
+		t.Fatalf("before: %s", found)
+	}
+	mongo.cut()
+	if found := asked(a, "/listing/find-companies"); found.status != 503 {
+		t.Fatalf("first: %s", found)
+	}
+	from := time.Now()
+	found := asked(a, "/listing/find-companies")
+	if took := time.Since(from); found.status != 503 || found.errorCode() != "STORE_UNAVAILABLE" || took < 4*time.Second || took >= 20*time.Second {
+		t.Fatalf("after %s: %s", took, found)
+	}
+}
+
+func TestAnswersNameNoHost(t *testing.T) {
+	log := recordLog(t)
+	x := ready(t)
+	mongo, a := behindProxy(t, x)
+	if found := asked(a, "/listing/find-companies"); found.status != 200 {
+		t.Fatalf("before: %s", found)
+	}
+	mongo.cut()
+	want := refusalOf(503, "SERVICE_UNAVAILABLE", "A store gave no answer in time", "STORE_UNAVAILABLE")
+	for _, path := range []string{"/listing/find-companies", "/health/subscriptions"} {
+		if got := envelope(asked(a, path)); got != want {
+			t.Fatalf("%s: %s", path, got)
+		}
+		if !slices.ContainsFunc(log.lines(), func(l string) bool {
+			return (strings.Contains(l, "level=WARN") || strings.Contains(l, "level=ERROR")) && strings.Contains(l, mongo.address())
+		}) {
+			t.Fatalf("%s: no log line names %s: %v", path, mongo.address(), log.lines())
+		}
+	}
+}
+
+func refusalOf(status int, err, message, code string) string {
+	text, _ := json.Marshal(map[string]any{"error": err, "message": message, "details": map[string]any{"errorCode": code}})
+	return fmt.Sprintf("%d %s", status, text)
+}
+
+func envelope(r answer) string {
+	var body any
+	_ = json.Unmarshal(r.body, &body)
+	text, _ := json.Marshal(body)
+	return fmt.Sprintf("%d %s", r.status, text)
+}
+
+func TestSpanHasNoQuery(t *testing.T) {
+	x := ready(t)
+	spans := tracetest.NewInMemoryExporter()
+	telemetry := esdm.TelemetryOf(sdktrace.NewTracerProvider(sdktrace.WithSyncer(spans)), sdkmetric.NewMeterProvider())
+	defer telemetry.Shutdown()
+	for _, target := range []string{"/listing/find-companies?q=geheim&city=Hamm", "/nothing?card=4711"} {
+		x.get(target)
+	}
+	var ended tracetest.SpanStubs
+	for _, span := range spans.GetSpans() {
+		if span.SpanKind == trace.SpanKindServer {
+			ended = append(ended, span)
+		}
+	}
+	if len(ended) != 2 {
+		t.Fatalf("%d spans of requests", len(ended))
+	}
+	for n, path := range []string{"/listing/find-companies", "/nothing"} {
+		shown := map[string]string{}
+		for _, a := range ended[n].Attributes {
+			shown[string(a.Key)] = a.Value.Emit()
+			for _, secret := range []string{"geheim", "Hamm", "4711"} {
+				if strings.Contains(a.Value.Emit(), secret) {
+					t.Fatalf("%s holds %s", a.Key, secret)
+				}
+			}
+		}
+		if shown["http.target"] != path || shown["url.path"] != path || strings.Contains(ended[n].Name, "?") {
+			t.Fatalf("span %s: %v", ended[n].Name, shown)
+		}
+	}
+}

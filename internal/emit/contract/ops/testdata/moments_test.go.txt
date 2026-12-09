@@ -1,0 +1,370 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+
+	"__MODULE__/esdm"
+)
+
+// A cursor and the event store it comes from, the size of the window and the memory a feed needs.
+
+const otherStore = "the event store is not the one this read store has read"
+
+// notes is a subscription over a real feed that notes what it handles, one lane for all.
+type notes struct {
+	store *esdm.Store
+	mu    sync.Mutex
+	seen  []int64
+}
+
+func (n *notes) SameStore(ctx context.Context, after *int64, last *esdm.Last) error {
+	return esdm.SameStore(ctx, n.store, after, last)
+}
+
+func (n *notes) Settles() time.Duration { return esdm.Settles }
+
+func (n *notes) Feed(ctx context.Context, after *int64) (*esdm.Feed, error) {
+	return n.store.Observe(ctx, after)
+}
+
+func (n *notes) Key(esdm.StoredEvent) (*string, error) {
+	row := "row"
+	return &row, nil
+}
+
+func (n *notes) Handle(event esdm.StoredEvent) error {
+	position, _ := esdm.Position(event.ID)
+	n.mu.Lock()
+	n.seen = append(n.seen, position)
+	n.mu.Unlock()
+	return nil
+}
+
+func (n *notes) handled() []int64 {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return slices.Clone(n.seen)
+}
+
+// follower is one subscription of a test on a read store, with its stored document.
+type follower struct {
+	t        *testing.T
+	id       string
+	db       *mongo.Database
+	registry *esdm.Registry
+	done     chan struct{}
+}
+
+func follow(t *testing.T, db *mongo.Database, id string, subscription esdm.Subscription, stored bson.D) *follower {
+	t.Helper()
+	row := append(esdm.Running(), bson.E{Key: "_id", Value: id}, bson.E{Key: "position", Value: nil})
+	for _, e := range stored {
+		row = slices.DeleteFunc(row, func(f bson.E) bool { return f.Key == e.Key })
+		row = append(row, e)
+	}
+	if _, err := db.Collection(esdm.Subscriptions).InsertOne(context.Background(), row); err != nil {
+		t.Fatal(err)
+	}
+	f := &follower{t: t, id: id, db: db, registry: esdm.NewRegistry(db, []string{id}, nil), done: make(chan struct{})}
+	go func() {
+		defer close(f.done)
+		esdm.RunSubscription(f.registry, id, &esdm.Lanes{}, subscription)
+	}()
+	t.Cleanup(func() {
+		f.registry.Stopping().End()
+		select {
+		case <-f.done:
+		case <-time.After(15 * time.Second):
+		}
+	})
+	return f
+}
+
+func (f *follower) status() esdm.SubscriptionRow {
+	rows, err := f.registry.All(context.Background())
+	if err != nil || len(rows) == 0 {
+		f.t.Fatalf("the status: %v", err)
+	}
+	return rows[0]
+}
+
+// until is the status once it has the state and, where one is given, the cursor is there.
+func (f *follower) until(state string, cursor *int64) esdm.SubscriptionRow {
+	f.t.Helper()
+	eventually(f.t, fmt.Sprintf("%s is %s at %s", f.id, state, shown(cursor)), func() bool {
+		if f.status().State != state {
+			return false
+		}
+		if cursor == nil {
+			return true
+		}
+		at, err := esdm.LoadCursor(context.Background(), f.db, f.id)
+		return err == nil && samePlace(at, cursor)
+	})
+	return f.status()
+}
+
+func (f *follower) row() bson.D {
+	var doc bson.D
+	if err := f.db.Collection(esdm.Subscriptions).FindOne(context.Background(), bson.D{{Key: "_id", Value: f.id}}).Decode(&doc); err != nil {
+		f.t.Fatal(err)
+	}
+	return doc
+}
+
+func (x *kitApp) three() {
+	for n := 1; n <= 3; n++ {
+		x.put(fmt.Sprintf("/row/%d", n), "test.row.a", map[string]any{})
+	}
+}
+
+func (x *kitApp) hashOf(position int64) string {
+	hash, err := x.a.store.HashAt(context.Background(), fmt.Sprint(position))
+	if err != nil || hash == nil {
+		x.t.Fatalf("no hash of event %d: %v", position, err)
+	}
+	return *hash
+}
+
+func TestEventStoreOfAnotherMomentEndsTheBoot(t *testing.T) {
+	x := ready(t)
+	x.three()
+	rows := x.db().Collection(esdm.Subscriptions)
+	for _, stored := range []bson.D{
+		{{Key: "position", Value: int64(99)}},
+		{{Key: "position", Value: int64(2)}, {Key: "last", Value: bson.D{{Key: "id", Value: "2"}, {Key: "hash", Value: strings.Repeat("f", 64)}}}},
+	} {
+		if _, err := rows.UpdateOne(context.Background(), bson.D{{Key: "_id", Value: "readers_1"}}, bson.D{{Key: "$set", Value: stored}}); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		command := appProcess(x.s, nil, "APP_ROLE=worker", "OPS_HEARTBEAT="+t.TempDir()+"/beat")
+		var log strings.Builder
+		command.Stderr = &log
+		done := make(chan error, 1)
+		if err := command.Start(); err != nil {
+			t.Fatal(err)
+		}
+		go func() { done <- command.Wait() }()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			_ = command.Process.Kill()
+			t.Fatalf("the worker did not end: %s", log.String())
+		}
+		cancel()
+		if code := command.ProcessState.ExitCode(); code != 78 || !strings.Contains(log.String(), otherStore) {
+			t.Fatalf("exit %d: %s", code, log.String())
+		}
+	}
+}
+
+func TestCursorOfAnOlderReleaseGoesOn(t *testing.T) {
+	x := starting(t)
+	x.three()
+	newest := *x.head()
+	last := func(position int64) bson.D {
+		return bson.D{{Key: "id", Value: fmt.Sprint(position)}, {Key: "hash", Value: x.hashOf(position)}}
+	}
+	for _, c := range []struct {
+		id     string
+		stored bson.D
+	}{
+		{"older_1", bson.D{{Key: "position", Value: newest - 1}}},
+		{"newer_1", bson.D{{Key: "position", Value: newest - 1}, {Key: "last", Value: last(newest - 2)}}},
+	} {
+		n := &notes{store: x.a.store}
+		f := follow(t, x.db(), c.id, n, c.stored)
+		f.until("running", &newest)
+		if seen := n.handled(); !slices.Equal(seen, []int64{newest}) {
+			t.Fatalf("%s handled %v", c.id, seen)
+		}
+		if got, want := fmt.Sprint(esdm.Field(f.row(), "last")), fmt.Sprint(last(newest)); got != want {
+			t.Fatalf("%s: last %s, want %s", c.id, got, want)
+		}
+	}
+}
+
+func TestRestoreUnderARunningWorkerHalts(t *testing.T) {
+	recordPauses(t)
+	x := starting(t)
+	x.three()
+	newest := *x.head()
+	cut := newProxy(t, storeAddress(x.s.eventStore))
+	behind := x.s
+	behind.eventStore = withStoreAddress(x.s.eventStore, cut.address())
+	store, err := openEventStore(behind)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { closeStore(store) })
+	f := follow(t, x.db(), "rows_1", &notes{store: store}, nil)
+	f.until("running", &newest)
+	restored(t, x, cut)
+	cut.cut()
+	time.Sleep(100 * time.Millisecond)
+	cut.open()
+	status := f.until("halted", nil)
+	if eventID(status) != fmt.Sprint(newest) || status.EventType == nil || *status.EventType != "read-after" || status.Attempts != 3 {
+		t.Fatalf("status %v", status.Entry())
+	}
+	if status.Error == nil || !strings.Contains(*status.Error, otherStore) {
+		t.Fatalf("error %v", status.Entry())
+	}
+	if cursor := x.cursor("rows_1"); !samePlace(cursor, &newest) {
+		t.Fatalf("cursor %s", shown(cursor))
+	}
+}
+
+// heldFeed is a subscription with one lane per subject, whose first event waits until it is released.
+type heldFeed struct {
+	store   *esdm.Store
+	ty      string
+	gate    chan struct{}
+	mu      sync.Mutex
+	handled map[int64]bool
+	started int
+}
+
+func (h *heldFeed) SameStore(context.Context, *int64, *esdm.Last) error { return nil }
+
+func (h *heldFeed) Settles() time.Duration { return esdm.Settles }
+
+func (h *heldFeed) Feed(ctx context.Context, after *int64) (*esdm.Feed, error) {
+	return h.store.Observe(ctx, after)
+}
+
+func (h *heldFeed) Key(event esdm.StoredEvent) (*string, error) {
+	if event.Type != h.ty {
+		return nil, nil
+	}
+	subject := event.Subject
+	return &subject, nil
+}
+
+func (h *heldFeed) Handle(event esdm.StoredEvent) error {
+	position, _ := esdm.Position(event.ID)
+	h.mu.Lock()
+	h.started++
+	h.mu.Unlock()
+	if strings.HasSuffix(event.Subject, "/0") {
+		<-h.gate
+		return nil
+	}
+	h.mu.Lock()
+	h.handled[position] = true
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *heldFeed) counts() (started, handled int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.started, len(h.handled)
+}
+
+func TestWindowEndsAtItsSize(t *testing.T) {
+	x := starting(t)
+	sizes := func(first, others, count int) []int {
+		return append([]int{first}, slices.Repeat([]int{others}, count-1)...)
+	}
+	cases := []struct {
+		ty            string
+		sizes         []int
+		before, after int
+	}{
+		{"test.row.a", sizes(1_048_576, 1_048_576, 80), 63, 79},
+		{"test.row.b", sizes(68_157_440, 0, 4), 0, 3},
+	}
+	var types []largeEvents
+	for _, c := range cases {
+		types = append(types, largeEvents{c.ty, c.sizes})
+	}
+	store := withLarge(t, x, types)
+	for _, c := range cases {
+		h := &heldFeed{store: store, ty: c.ty, gate: make(chan struct{}), handled: map[int64]bool{}}
+		f := follow(t, x.db(), strings.ReplaceAll(c.ty, ".", "_")+"_1", h, nil)
+		eventually(t, "the window is full", func() bool { started, handled := h.counts(); return started > 0 && handled >= c.before }, 120*time.Second)
+		time.Sleep(2 * time.Second)
+		if _, handled := h.counts(); handled != c.before {
+			t.Fatalf("%s: %d handled behind the open one, want %d", c.ty, handled, c.before)
+		}
+		close(h.gate)
+		eventually(t, "all are handled", func() bool { _, handled := h.counts(); return handled == c.after }, 120*time.Second)
+		f.registry.Stopping().End()
+	}
+}
+
+func TestMemoryDoesNotGrowWithTheEvents(t *testing.T) {
+	if os.Getenv("ESDM_FULL") == "" {
+		t.Skip("full tier: ESDM_FULL=1")
+	}
+	x := starting(t)
+	f := follow(t, x.db(), "rows_1", &notes{store: x.a.store}, nil)
+	text := strings.Repeat("x", 8_192)
+	var live []uint64
+	for _, count := range []int{1_000, 4_000} {
+		for n := 0; n < count/50; n++ {
+			var wait sync.WaitGroup
+			for i := range 50 {
+				wait.Go(func() {
+					written := []esdm.Written{{Type: "test.row.a", Payload: esdm.NewObject("n", esdm.Number(n*50+i), "text", text)}}
+					if err := x.a.store.Append(context.Background(), "/row/1", written, nil, "corr", nil); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+			wait.Wait()
+		}
+		f.until("running", x.head())
+		time.Sleep(time.Second)
+		runtime.GC()
+		var memory runtime.MemStats
+		runtime.ReadMemStats(&memory)
+		live = append(live, memory.HeapAlloc)
+	}
+	if grown := int64(live[1]) - int64(live[0]); grown >= 8_000_000 {
+		t.Fatalf("the live memory grew by %d bytes: %v", grown, live)
+	}
+}
+
+// watchedStates notes every state and count of attempts of a follower, each once in a row.
+func watchedStates(t *testing.T, f *follower) func() [][2]string {
+	var mu sync.Mutex
+	var shownStates [][2]string
+	stop := make(chan struct{})
+	t.Cleanup(func() { close(stop) })
+	go func() {
+		for {
+			if rows, err := f.registry.All(context.Background()); err == nil && len(rows) > 0 {
+				now := [2]string{rows[0].State, fmt.Sprint(rows[0].Attempts)}
+				mu.Lock()
+				if len(shownStates) == 0 || shownStates[len(shownStates)-1] != now {
+					shownStates = append(shownStates, now)
+				}
+				mu.Unlock()
+			}
+			select {
+			case <-stop:
+				return
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+	}()
+	return func() [][2]string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(shownStates)
+	}
+}

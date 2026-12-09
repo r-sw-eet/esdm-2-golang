@@ -1,0 +1,110 @@
+# Generated stack: eventstore (PostgreSQL, the eventstore table), readstore (MongoDB: read models, cursors, statuses),
+# api (HTTP only) and worker (subscriptions, process managers), one image in two roles.
+#
+# To deploy: `docker compose -f compose.yaml up -d` with POSTGRES_PASSWORD in the environment or in a file .env.
+# It publishes the api only. The readstore has no login: whoever is in this compose network can read and write it.
+services:
+  eventstore:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-}"
+      POSTGRES_DB: app
+    healthcheck:
+      # over TCP: the init-time server answers on the socket only, then restarts
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U app -d app"]
+      # every second while it starts, every 30 s once it answers (Docker Engine 25 or later)
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+      start_interval: 1s
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    # compose starts nothing without this variable; a plain ${NAME:?} would stop the local stack too
+    secrets: [eventstore]
+
+  readstore:
+    image: mongo:7
+    restart: unless-stopped
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      # every second while it starts, every 30 s once it answers (Docker Engine 25 or later)
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+      start_interval: 1s
+
+  api:
+    build: .
+    # one image for both roles: the worker runs what the api was built from
+    image: ${COMPOSE_PROJECT_NAME:-{{.App}}}-app
+    restart: unless-stopped
+    # longer than the app takes to finish what it has
+    stop_grace_period: 15s
+    # the same limit for every app container of the family
+    cpus: "2"
+    mem_limit: 1g
+    environment:
+      APP_ROLE: api
+      HTTP_PORT: "8080"
+      # HTTP worker threads, matched to the cpus limit
+      APP_CPUS: "2"
+      MONGO_DB: app
+      MONGO_URL: "mongodb://readstore:27017"
+      DATABASE_URL: "postgres://app:${POSTGRES_PASSWORD:-}@eventstore:5432/app"
+{{.Wiring}}    depends_on:
+      eventstore:
+        condition: service_healthy
+      readstore:
+        condition: service_healthy
+    # healthy once GET /health answers 200
+    healthcheck:
+      test: ["CMD", "app", "health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+      start_interval: 1s
+    ports:
+      - "8080:8080"
+
+  worker:
+    build: .
+    # one image for both roles: the worker runs what the api was built from
+    image: ${COMPOSE_PROJECT_NAME:-{{.App}}}-app
+    restart: unless-stopped
+    # longer than the app takes to finish what it has
+    stop_grace_period: 15s
+    # the same limit for every app container of the family
+    cpus: "2"
+    mem_limit: 1g
+    environment:
+      APP_ROLE: worker
+      MONGO_DB: app
+      MONGO_URL: "mongodb://readstore:27017"
+      DATABASE_URL: "postgres://app:${POSTGRES_PASSWORD:-}@eventstore:5432/app"
+{{.Wiring}}    depends_on:
+      eventstore:
+        condition: service_healthy
+      readstore:
+        condition: service_healthy
+    # alive while it runs its feeds, halted ones included, so a halt never restarts it
+    healthcheck:
+      test: ["CMD", "ops", "status", "--alive"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+      start_interval: 1s
+
+volumes:
+  postgres-data:
+  mongo-data:
+secrets:
+  eventstore:
+    environment: POSTGRES_PASSWORD

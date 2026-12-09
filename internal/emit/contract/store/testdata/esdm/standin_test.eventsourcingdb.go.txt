@@ -1,0 +1,233 @@
+package esdm
+
+// A stand-in EventSourcingDB on a raw connection: each request is answered as a plan says, and may end whole, stay open,
+// send a heartbeat each second, or break off.
+
+import (
+	"bufio"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type ending int
+
+const (
+	endWhole ending = iota
+	endOpen
+	endBeating
+	endBroken
+)
+
+// kitReply is one answer: a status and a body (nil status: no answer at all), with or without the store's headers.
+type kitReply struct {
+	status  int
+	body    string
+	ends    ending
+	bare    bool
+	raw     string
+	noReply bool
+}
+
+func replyOf(status int, body string) kitReply { return kitReply{status: status, body: body} }
+
+// kitAsked is a request the stand-in got.
+type kitAsked struct {
+	method, path string
+	body         []byte
+}
+
+func (a kitAsked) json() map[string]any {
+	var out map[string]any
+	_ = json.Unmarshal(a.body, &out)
+	return out
+}
+
+type kitStandIn struct {
+	url   string
+	mu    sync.Mutex
+	asked []kitAsked
+	roots *x509.CertPool
+}
+
+func (s *kitStandIn) all() []kitAsked {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]kitAsked(nil), s.asked...)
+}
+
+// kitCert is a certificate for 127.0.0.1 and the pool that trusts it.
+func kitCert(t *testing.T) (tls.Certificate, *x509.CertPool) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "127.0.0.1"}, NotBefore: time.Now().Add(-time.Hour),
+		NotAfter: time.Now().Add(time.Hour), IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}, IsCA: true, BasicConstraintsValid: true,
+		KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(parsed)
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, pool
+}
+
+// newStandIn answers every request by plan; withTLS serves https with a certificate of its own.
+func newStandIn(t *testing.T, withTLS bool, plan func(kitAsked) kitReply) *kitStandIn {
+	t.Helper()
+	var listener net.Listener
+	var err error
+	s := &kitStandIn{}
+	if withTLS {
+		cert, pool := kitCert(t)
+		s.roots = pool
+		listener, err = tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
+	} else {
+		listener, err = net.Listen("tcp", "127.0.0.1:0")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	scheme := "http"
+	if withTLS {
+		scheme = "https"
+	}
+	s.url = scheme + "://" + listener.Addr().String()
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go s.serve(conn, plan)
+		}
+	}()
+	return s
+}
+
+func (s *kitStandIn) serve(conn net.Conn, plan func(kitAsked) kitReply) {
+	defer conn.Close()
+	lines := bufio.NewReader(conn)
+	for {
+		request, err := http.ReadRequest(lines)
+		if err != nil {
+			return
+		}
+		body, _ := io.ReadAll(request.Body)
+		asked := kitAsked{method: request.Method, path: request.URL.Path, body: body}
+		s.mu.Lock()
+		s.asked = append(s.asked, asked)
+		s.mu.Unlock()
+		reply := plan(asked)
+		switch {
+		case reply.raw != "":
+			_, _ = io.WriteString(conn, reply.raw)
+			return
+		case reply.noReply:
+			return
+		}
+		server := "Server: EventSourcingDB/1.3.0\r\n"
+		if reply.bare {
+			server = ""
+		}
+		if reply.ends == endWhole {
+			_, _ = fmt.Fprintf(conn, "HTTP/1.1 %d %s\r\n%sContent-Type: application/x-ndjson\r\nContent-Length: %d\r\n\r\n%s",
+				reply.status, http.StatusText(reply.status), server, len(reply.body), reply.body)
+			continue
+		}
+		_, _ = fmt.Fprintf(conn, "HTTP/1.1 %d %s\r\n%sContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\n\r\n",
+			reply.status, http.StatusText(reply.status), server)
+		chunk := func(text string) bool {
+			_, err := fmt.Fprintf(conn, "%x\r\n%s\r\n", len(text), text)
+			return err == nil
+		}
+		if reply.body != "" && !chunk(reply.body) {
+			return
+		}
+		switch reply.ends {
+		case endBroken:
+			return
+		case endOpen:
+			time.Sleep(time.Minute)
+			return
+		case endBeating:
+			for range 60 {
+				time.Sleep(time.Second)
+				if !chunk(`{"type":"heartbeat","data":{}}` + "\n") {
+					return
+				}
+			}
+			return
+		}
+	}
+}
+
+func itemLine(ty string, data any) string {
+	text, _ := json.Marshal(map[string]any{"type": ty, "data": data})
+	return string(text) + "\n"
+}
+
+func endLine() string { return itemLine("end", map[string]any{}) }
+
+func eventLine(id int64) string {
+	zeros := strings.Repeat("0", 64)
+	return itemLine("event", map[string]any{"specversion": "1.0", "id": fmt.Sprint(id), "time": "2026-01-01T00:00:00Z", "source": "https://it",
+		"subject": "/row/a", "type": "test.row.a", "datacontenttype": "application/json", "data": map[string]any{"payload": map[string]any{}, "nimbusMeta": map[string]any{}},
+		"hash": zeros, "predecessorhash": zeros})
+}
+
+func refusedLine(code string) string {
+	return itemLine("error", map[string]any{"code": "https://docs.eventsourcingdb.io/errors/" + code, "description": "refused", "details": map[string]any{}})
+}
+
+func verifiedLine() string {
+	return itemLine("event", map[string]any{"type": tokenVerified, "data": map[string]any{}})
+}
+
+// inTurn answers in turn; the last answer stays.
+func inTurn(replies ...kitReply) func(kitAsked) kitReply {
+	var mu sync.Mutex
+	next := 0
+	return func(kitAsked) kitReply {
+		mu.Lock()
+		defer mu.Unlock()
+		reply := replies[min(next, len(replies)-1)]
+		next++
+		return reply
+	}
+}
+
+func storeAt(t *testing.T, url string) *Store {
+	t.Helper()
+	store, err := NewStore(url, "token", "https://it")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store
+}
+
+// kitShortStall makes the stall short for one test.
+func kitShortStall(t *testing.T, d time.Duration) {
+	stall = d
+	t.Cleanup(func() { stall = Stall })
+}

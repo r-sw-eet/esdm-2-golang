@@ -1,0 +1,195 @@
+{
+  "domain": "todo",
+  "contexts": [
+    {
+      "name": "tasks",
+      "commands": [
+        {
+          "name": "add-task",
+          "lifecycle": "create",
+          "path": "/tasks/add-task",
+          "fields": [
+            {
+              "name": "title",
+              "type": "string",
+              "feel": null
+            }
+          ],
+          "guard": null
+        },
+        {
+          "name": "rename-task",
+          "lifecycle": "mutate",
+          "path": "/tasks/rename-task",
+          "fields": [
+            {
+              "name": "id",
+              "type": "string",
+              "feel": null
+            },
+            {
+              "name": "title",
+              "type": "string",
+              "feel": null
+            }
+          ],
+          "guard": {
+            "from": [
+              "open"
+            ],
+            "when": null
+          }
+        },
+        {
+          "name": "set-completion",
+          "lifecycle": "mutate",
+          "path": "/tasks/set-completion",
+          "fields": [
+            {
+              "name": "id",
+              "type": "string",
+              "feel": null
+            },
+            {
+              "name": "completed",
+              "type": "boolean",
+              "feel": null
+            }
+          ],
+          "guard": {
+            "from": [
+              "open"
+            ],
+            "when": null
+          }
+        },
+        {
+          "name": "delete-task",
+          "lifecycle": "delete",
+          "path": "/tasks/delete-task",
+          "fields": [
+            {
+              "name": "id",
+              "type": "string",
+              "feel": null
+            }
+          ],
+          "guard": {
+            "from": [
+              "open"
+            ],
+            "when": null
+          }
+        }
+      ],
+      "queries": [
+        {
+          "name": "list-deleted-tasks",
+          "path": "/tasks/list-deleted-tasks",
+          "kind": "list",
+          "params": [
+            {
+              "name": "page",
+              "type": "integer",
+              "required": false,
+              "default": 1,
+              "maximum": null,
+              "enum": null
+            },
+            {
+              "name": "pageSize",
+              "type": "integer",
+              "required": false,
+              "default": 50,
+              "maximum": 200,
+              "enum": null
+            }
+          ],
+          "readModel": "deleted-tasks"
+        },
+        {
+          "name": "list-tasks",
+          "path": "/tasks/list-tasks",
+          "kind": "list",
+          "params": [
+            {
+              "name": "page",
+              "type": "integer",
+              "required": false,
+              "default": 1,
+              "maximum": null,
+              "enum": null
+            },
+            {
+              "name": "pageSize",
+              "type": "integer",
+              "required": false,
+              "default": 50,
+              "maximum": 200,
+              "enum": null
+            }
+          ],
+          "readModel": "tasks"
+        },
+        {
+          "name": "get-task",
+          "path": "/tasks/get-task",
+          "kind": "get",
+          "params": [
+            {
+              "name": "id",
+              "type": "string",
+              "required": true,
+              "default": null,
+              "maximum": null,
+              "enum": null
+            }
+          ],
+          "readModel": "tasks"
+        }
+      ],
+      "readModels": [
+        {
+          "name": "tasks",
+          "columns": [
+            {
+              "name": "id",
+              "type": "string",
+              "identity": true
+            },
+            {
+              "name": "title",
+              "type": "string",
+              "identity": false
+            },
+            {
+              "name": "completed",
+              "type": "boolean",
+              "identity": false
+            }
+          ],
+          "listPath": "/tasks/list-tasks",
+          "stateMachine": null
+        },
+        {
+          "name": "deleted-tasks",
+          "columns": [
+            {
+              "name": "id",
+              "type": "string",
+              "identity": true
+            },
+            {
+              "name": "title",
+              "type": "string",
+              "identity": false
+            }
+          ],
+          "listPath": "/tasks/list-deleted-tasks",
+          "stateMachine": null
+        }
+      ]
+    }
+  ],
+  "policies": []
+}

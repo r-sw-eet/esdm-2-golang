@@ -1,0 +1,11 @@
+package process
+
+import "library/esdm"
+
+// What the outside tests of the engine reach beyond its API: its timer loop, and its feed as the subscription runs it.
+
+// Clock is the timer loop of the engine; it ends once fed is closed.
+func (e *Engine) Clock(fed <-chan struct{}) { e.clock(fed) }
+
+// Subscription is the feed of the engine as a subscription, with the lanes it runs its events in.
+func (e *Engine) Subscription() (esdm.Subscription, *esdm.Lanes) { return &manager{e}, e.lanes }

@@ -1,0 +1,309 @@
+package process_test
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+
+	"library/esdm"
+	"library/process"
+)
+
+func skip(s *Stage, id string) (*esdm.Object, error) {
+	return esdm.SkipInstance(context.Background(), s.Store.DB, NAME, "l1", id)
+}
+
+// park puts events into the inbox of l1 as the engine parks them.
+func park(t *testing.T, s *Stage, events ...process.FeedEvent) {
+	t.Helper()
+	for _, event := range events {
+		entry := bson.D{field("_id", "l1:"+event.ID), field("instance", "l1"), field("position", event.Position),
+			field("event", bson.D{field("id", event.ID), field("position", event.Position), field("type", event.Type), field("time", event.Time),
+				field("data", esdm.Doc(event.Data))})}
+		if _, err := s.Inbox().InsertOne(context.Background(), entry); err != nil {
+			t.Fatalf("an entry: %v", err)
+		}
+	}
+}
+
+func setOn(t *testing.T, s *Stage, id string, update bson.D) {
+	t.Helper()
+	if _, err := s.Rows().UpdateOne(context.Background(), bson.D{{Key: "_id", Value: id}}, update); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// blueprint-test: R3-10.older-halt-shapes-are-halts
+func TestOlderHaltShapesAreHalts(t *testing.T) {
+	s := NewStage(t)
+	for _, older := range []struct {
+		halted any
+		error  string
+	}{{true, "unknown"}, {"boom", "boom"}} {
+		s.Put(base(field("outbox", bson.A{charge()}), field("halted", older.halted)))
+		halts := s.Halts()
+		if len(halts) != 1 {
+			t.Fatalf("halts: %s", text(halts))
+		}
+		halt := halts[0].(map[string]any)
+		want(t, "command, attempts, error", []any{halt["command"], halt["attempts"], halt["error"]},
+			[]any{map[string]any{"id": CHARGE, "type": "charge-fine"}, 3, older.error})
+		s.Tick()
+	}
+	want(t, "sent", s.Acts.IDs(), []string{})
+}
+
+func haltedTimer(arming string) bson.D {
+	timers := bson.D{field("remind", bson.D{field("armingId", arming), field("due", "2020-01-01T00:00:00.000Z")}),
+		field("overdue", bson.D{field("armingId", "a2"), field("due", "2099-02-01T00:00:00.000Z")})}
+	return base(field("timers", timers), field("nextDue", "2020-01-01T00:00:00.000Z"), field("halted", haltOn("event", "a1", "timer:remind")),
+		field("stepFailures", int64(3)), field("failingStep", "timer:remind:a1"))
+}
+
+func lifted(t *testing.T, record map[string]any) {
+	t.Helper()
+	if record["halted"] != nil || has(record, "stepFailures") || has(record, "failingStep") || has(record, "failures") {
+		t.Fatal(text(record))
+	}
+}
+
+// blueprint-test: R3-11.skip-of-a-timer-halt-drops-the-arming
+func TestSkipOfATimerHaltDropsTheArming(t *testing.T) {
+	s := NewStage(t)
+	s.Put(haltedTimer("a1"))
+	_, err := skip(s, "a1")
+	must(t, err)
+	record := s.Read()
+	lifted(t, record)
+	want(t, "timers", record["timers"], map[string]any{"overdue": map[string]any{"armingId": "a2", "due": "2099-02-01T00:00:00.000Z"}})
+	want(t, "next due", record["nextDue"], "2099-02-01T00:00:00.000Z")
+	s.Tick()
+	if len(s.Acts.IDs()) > 0 || len(outboxIDs(s.Read())) > 0 {
+		t.Fatal(text(s.Read()))
+	}
+}
+
+// blueprint-test: R3-11.skip-keeps-a-newer-arming
+func TestSkipKeepsANewerArming(t *testing.T) {
+	s := NewStage(t)
+	s.Put(haltedTimer("a9"))
+	_, err := skip(s, "a1")
+	must(t, err)
+	record := s.Read()
+	lifted(t, record)
+	want(t, "arming", record["timers"].(map[string]any)["remind"].(map[string]any)["armingId"], "a9")
+}
+
+// blueprint-test: R3-11.skip-of-an-event-halt-drops-the-parked-event
+func TestSkipOfAnEventHaltDropsTheParkedEvent(t *testing.T) {
+	s := NewStage(t)
+	s.Put(base(field("halted", haltOn("event", "2", "library.loan.loan-overdue")), field("stepFailures", int64(3)), field("failingStep", "event:2"),
+		field("parked", true)))
+	park(t, s, overdue(2), held(3))
+	_, err := skip(s, "2")
+	must(t, err)
+	record := s.Read()
+	lifted(t, record)
+	want(t, "parked", []any{record["parked"], s.Parked()}, []any{true, []string{"l1:3"}})
+	s.Quiet()
+	record = s.Read()
+	if record["position"] != 3.0 || has(record, "parked") || len(s.Parked()) > 0 {
+		t.Fatal(text(record))
+	}
+	if len(s.Acts.IDs()) > 0 || len(outboxIDs(record)) > 0 {
+		t.Fatal(text(record))
+	}
+}
+
+// blueprint-test: R3-11.timer-step-halts-naming-its-arming
+func TestTimerStepHaltsNamingItsArming(t *testing.T) {
+	s := NewStage(t)
+	s.Put(base(field("timers", bson.D{field("remind", due())}), field("nextDue", "2020-01-01T00:00:00.000Z")))
+	s.Acts.Steps.Set(nil, Boom())
+	s.Quiet()
+	record := s.Read()
+	want(t, "runs", s.Acts.Stepped(), 3)
+	halted := record["halted"].(map[string]any)
+	want(t, "event, command, attempts", []any{halted["event"], halted["command"], halted["attempts"]},
+		[]any{map[string]any{"id": "a1", "type": "timer:remind"}, nil, 3})
+	want(t, "failing step, failures", []any{record["failingStep"], record["stepFailures"]}, []any{"timer:remind:a1", 3})
+}
+
+// blueprint-test: R6-3.park-and-repair-keep-each-other
+func TestParkAndRepairKeepEachOther(t *testing.T) {
+	for _, repairIsSlow := range []bool{false, true} {
+		s := NewStage(t)
+		s.Put(base(field("halted", halt())))
+		// The client behind both writes late, so the other one lands between its read and its write.
+		s.Store.Delay(t, []string{"update"}, 1, 400)
+		if repairIsSlow {
+			repaired := make(chan error, 1)
+			go func() {
+				_, err := esdm.RetryInstance(context.Background(), s.Store.DB, NAME, "l1")
+				repaired <- err
+			}()
+			time.Sleep(150 * time.Millisecond)
+			must(t, s.Feed(renewed(12)))
+			must(t, <-repaired)
+		} else {
+			parking := make(chan error, 1)
+			go func() { parking <- s.Feed(renewed(12)) }()
+			time.Sleep(150 * time.Millisecond)
+			_, err := esdm.RetryInstance(context.Background(), s.DB, NAME, "l1")
+			must(t, err)
+			must(t, <-parking)
+		}
+		record := s.Read()
+		want(t, "halted, parked, inbox", []any{record["halted"], record["parked"], s.Parked()}, []any{nil, true, []string{"l1:12"}})
+		s.Quiet()
+		want(t, "position", s.Read()["position"], 12)
+	}
+}
+
+// blueprint-test: R6-3.drain-keeps-a-late-park
+func TestDrainKeepsALatePark(t *testing.T) {
+	s := NewStage(t)
+	s.Put(base(field("parked", true)))
+	s.Store.Delay(t, []string{"update"}, 1, 400)
+	must(t, s.Engine.Tick())
+	time.Sleep(150 * time.Millisecond)
+	park(t, s, renewed(2))
+	setOn(t, s, "l1", bson.D{{Key: "$set", Value: bson.D{{Key: "parked", Value: true}}}})
+	s.Quiet()
+	record := s.Read()
+	if record["position"] != 2.0 || has(record, "parked") || len(s.Parked()) > 0 {
+		t.Fatal(text(record))
+	}
+}
+
+// blueprint-test: R6-3.skip-keeps-a-late-park
+func TestSkipKeepsALatePark(t *testing.T) {
+	s := NewStage(t)
+	s.Put(base(field("halted", haltOn("event", "2", "library.loan.loan-renewed")), field("stepFailures", int64(3)), field("failingStep", "event:2"),
+		field("parked", true)))
+	park(t, s, renewed(2))
+	s.Store.Delay(t, []string{"update"}, 1, 400)
+	skipped := make(chan error, 1)
+	go func() {
+		_, err := skip(s, "2")
+		skipped <- err
+	}()
+	time.Sleep(150 * time.Millisecond)
+	if len(s.Parked()) > 0 {
+		t.Fatal("the skip has not dropped its event")
+	}
+	park(t, s, held(3))
+	setOn(t, s, "l1", bson.D{{Key: "$set", Value: bson.D{{Key: "parked", Value: true}}}})
+	must(t, <-skipped)
+	record := s.Read()
+	want(t, "halted, parked, inbox", []any{record["halted"], record["parked"], s.Parked()}, []any{nil, true, []string{"l1:3"}})
+	s.Quiet()
+	record = s.Read()
+	if record["position"] != 3.0 || !same(record["timers"], map[string]any{}) || has(record, "parked") || len(s.Parked()) > 0 {
+		t.Fatal(text(record))
+	}
+}
+
+// blueprint-test: R6-3.skip-removes-only-the-named-command
+func TestSkipRemovesOnlyTheNamedCommand(t *testing.T) {
+	s := NewStage(t)
+	s.Put(base(field("outbox", bson.A{charge(), chargeAs("loan-watch:l1:1:1")}), field("halted", haltOn("command", CHARGE, "charge-fine")),
+		field("failures", int64(3))))
+	s.Store.Delay(t, []string{"update"}, 1, 400)
+	type skipped struct {
+		answer *esdm.Object
+		err    error
+	}
+	skipping := make(chan skipped, 1)
+	go func() {
+		answer, err := skip(s, CHARGE)
+		skipping <- skipped{answer, err}
+	}()
+	time.Sleep(150 * time.Millisecond)
+	setOn(t, s, "l1", bson.D{{Key: "$push", Value: bson.D{{Key: "outbox", Value: chargeAs("loan-watch:l1:2:0")}}}})
+	done := <-skipping
+	must(t, done.err)
+	answer := plain(done.answer).(map[string]any)
+	want(t, "skipped, command, inbox", []any{answer["skipped"], answer["command"].(map[string]any)["id"], answer["inbox"]}, []any{PM, CHARGE, 0})
+	record := s.Read()
+	lifted(t, record)
+	want(t, "outbox", outboxIDs(record), []string{"loan-watch:l1:1:1", "loan-watch:l1:2:0"})
+}
+
+// blueprint-test: P1002-13.skip-instance-refuses-another-id
+func TestSkipInstanceRefusesAnotherID(t *testing.T) {
+	s := NewStage(t)
+	for _, halted := range []bson.D{haltOn("command", CHARGE, "charge-fine"), haltOn("event", "7", "library.loan.loan-renewed")} {
+		s.Put(base(field("outbox", bson.A{charge()}), field("halted", halted)))
+		before := s.Read()
+		_, err := skip(s, "wrong")
+		if err == nil {
+			t.Fatal("another id is skipped")
+		}
+		refused := esdm.RefusedOf(err)
+		want(t, "code, exit", []any{refused.Code, refused.Exit()}, []any{"WRONG_EVENT", 1})
+		want(t, "record", s.Read(), before)
+	}
+}
+
+// blueprint-test: R6-3.no-lane-writes-the-whole-record
+func TestNoLaneWritesTheWholeRecord(t *testing.T) {
+	RecordPauses()
+	s := NewStage(t)
+	s.Put(base(field("outbox", bson.A{charge()}), field("probe", int64(1))))
+	probe := func() {
+		t.Helper()
+		want(t, "probe", s.Read()["probe"], 1)
+	}
+	// A counted send, a step, a sent command.
+	s.Acts.Sends.Set([]Does{Boom()}, Works)
+	s.Tick()
+	want(t, "failures", s.Read()["failures"], 1)
+	probe()
+	must(t, s.Feed(held(2)))
+	s.Quiet()
+	want(t, "position, sent", []any{s.Read()["position"], s.Acts.IDs()}, []any{2, []string{CHARGE, CHARGE}})
+	probe()
+	setOn(t, s, "l1", bson.D{{Key: "$set", Value: bson.D{{Key: "timers", Value: bson.D{field("remind", due())}}, {Key: "nextDue", Value: "2020-01-01T00:00:00.000Z"}}}})
+	s.Quiet()
+	if ids := s.Acts.IDs(); ids[len(ids)-1] != "loan-watch:l1:a1:0" {
+		t.Fatalf("sent: %v", ids)
+	}
+	probe()
+	// Counted steps up to the halt; a second worker that failed too does not replace it.
+	rival := s.Another()
+	failing := func(message string) Does { return Fails(esdm.FatalFailure(message)) }
+	s.Acts.Steps.Set([]Does{failing("first"), failing("first"), failing("first"), failing("second")}, Works)
+	must(t, s.Feed(renewed(3)))
+	halted := s.Read()["halted"].(map[string]any)
+	want(t, "error, attempts", []any{halted["error"], halted["attempts"]}, []any{"first", 3})
+	probe()
+	must(t, rival.Handle(renewed(4)))
+	want(t, "halted", s.Read()["halted"], halted)
+	probe()
+	s.Retry()
+	probe()
+}
+
+// blueprint-test: R6-3.no-lane-writes-the-whole-record
+func TestOfTwoHaltsTheFirstStays(t *testing.T) {
+	RecordPauses()
+	s := NewStage(t)
+	s.Put(base(field("probe", int64(1)), field("stepFailures", int64(2)), field("failingStep", "event:3")))
+	s.Acts.InStep(func() {
+		// Another client: the halt comes from outside the engine.
+		halted := bson.D{{Key: "$set", Value: bson.D{{Key: "halted", Value: halt()}}}}
+		if _, err := s.DB.Collection("pm_loan_watch").UpdateOne(context.Background(), bson.D{{Key: "_id", Value: "l1"}}, halted); err != nil {
+			t.Errorf("a halt: %v", err)
+		}
+	})
+	s.Acts.Steps.Set(nil, Boom())
+	must(t, s.Feed(renewed(3)))
+	record := s.Read()
+	want(t, "halted, probe", []any{record["halted"], record["probe"]}, []any{halt(), 1})
+	halts, err := esdm.HaltedInstances(context.Background(), s.DB, NAME, 100)
+	must(t, err)
+	want(t, "error", plain(halts).([]any)[0].(map[string]any)["error"], "x")
+}

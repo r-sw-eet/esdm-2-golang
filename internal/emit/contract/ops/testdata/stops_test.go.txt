@@ -1,0 +1,119 @@
+package main
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"__MODULE__/esdm"
+)
+
+// What an api that is told to stop still does.
+
+func apiProcess(t *testing.T, s settings) (*runningApp, string) {
+	t.Helper()
+	port := freePort(t)
+	api := startProcess(t, s, nil, "APP_ROLE=api", "APP_CPUS=2", "HTTP_PORT="+port)
+	eventually(t, "the api answers", func() bool {
+		response, err := http.Get("http://127.0.0.1:" + port + "/health")
+		if err != nil {
+			return false
+		}
+		response.Body.Close()
+		return response.StatusCode == 200
+	})
+	return api, port
+}
+
+func TestStoredCommandsAreAnsweredOnAStop(t *testing.T) {
+	x := ready(t)
+	store := newProxy(t, storeAddress(x.s.eventStore))
+	behind := x.s
+	behind.eventStore = withStoreAddress(x.s.eventStore, store.address())
+	api, port := apiProcess(t, behind)
+	store.delayBy(500 * time.Millisecond)
+	var mu sync.Mutex
+	answered := map[string]bool{}
+	stop := make(chan struct{})
+	var clients sync.WaitGroup
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 30 * time.Second}
+	for range 40 {
+		clients.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				id := rand.Text()
+				body, _ := json.Marshal(firm(id))
+				response, err := client.Post("http://127.0.0.1:"+port+listPath, "application/json", bytes.NewReader(body))
+				if err == nil {
+					response.Body.Close()
+					if response.StatusCode == 200 {
+						mu.Lock()
+						answered[id] = true
+						mu.Unlock()
+						continue
+					}
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+		})
+	}
+	eventually(t, "60 answers", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(answered) >= 60
+	})
+	if err := api.command.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	code := api.waitEnd(t, 20*time.Second)
+	time.Sleep(500 * time.Millisecond)
+	close(stop)
+	clients.Wait()
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, api.text())
+	}
+	var silent []string
+	for _, e := range x.events() {
+		id := fmt.Sprint(e.Payload().(*esdm.Object).At("id"))
+		if !answered[id] {
+			silent = append(silent, id)
+		}
+	}
+	if len(silent) > 0 {
+		t.Fatalf("%d of %d stored without an answer", len(silent), len(answered))
+	}
+}
+
+func TestStopEndsAtItsDeadline(t *testing.T) {
+	x := ready(t)
+	api, port := apiProcess(t, x.s)
+	line, err := net.Dial("tcp", "127.0.0.1:"+port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer line.Close()
+	head := "POST " + listPath + " HTTP/1.1\r\nHost: app\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{"
+	if _, err := line.Write([]byte(head)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if err := api.command.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	from := time.Now()
+	code := api.waitEnd(t, 20*time.Second)
+	if took := time.Since(from); code != 0 || took < 7500*time.Millisecond || took >= 15*time.Second {
+		t.Fatalf("exit %d after %s: %s", code, took, api.text())
+	}
+}

@@ -1,0 +1,268 @@
+package PKG_test
+
+// The shared vectors of lists and searches, run through the emitted queries of the app on the test MongoDB: each set of
+// rows goes into a database of its own through the app's projections. Copied in by internal/emit/contract/vectors, which
+// also writes appQueries, appModels and appProjections.
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"go.mongodb.org/mongo-driver/v2/mongo"
+
+	pure "APP/esdm"
+	vectors "APP/vectorkit"
+)
+
+var refusal = []string{"error", "errorCode", "query", "parameter"}
+
+var databases atomic.Int64
+
+// filled is a database of the read store holding the rows, written as the app's projections write them.
+func filled(t *testing.T, rows []any) *mongo.Database {
+	t.Helper()
+	address := os.Getenv("ESDM_IT_MONGO_URL")
+	if address == "" {
+		t.Skip("ESDM_IT_MONGO_URL is not set: eval \"$(scripts/stores.sh up)\"")
+	}
+	read, err := pure.OpenReadStore(address, fmt.Sprintf("vectors_%d_%d", os.Getpid(), databases.Add(1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = read.DB.Drop(context.Background())
+		read.Close()
+	})
+	ctx := context.Background()
+	for _, model := range appModels {
+		if err := pure.EnsureIndexes(ctx, read.DB, model); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for n, raw := range rows {
+		row, ok := raw.(*pure.Object)
+		if !ok {
+			t.Fatalf("a row is no object: %s", pure.Text(raw))
+		}
+		for _, p := range appProjections {
+			event := pure.StoredEvent{ID: strconv.Itoa(n + 1), Type: p.created, Data: []byte(`{"payload":` + pure.Text(row) + `}`)}
+			if err := p.project(ctx, read.DB, event); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return read.DB
+}
+
+// asked is the answer as the vectors write it: the ids of the items, or the refusal.
+func asked(t *testing.T, db *mongo.Database, query, request string) *pure.Object {
+	t.Helper()
+	run, ok := appQueries[query]
+	if !ok {
+		t.Fatalf("the app has no query %s", query)
+	}
+	answer, refused := run(context.Background(), db, request)
+	if refused != nil {
+		return pure.NewObject("error", refused.Kind, "errorCode", refused.Details.At("errorCode"),
+			"query", refused.Details.At("query"), "parameter", refused.Details.At("parameter"))
+	}
+	answer = pure.Clone(answer).(*pure.Object)
+	items, _ := answer.At("items").([]any)
+	ids := make([]any, 0, len(items))
+	for _, item := range items {
+		ids = append(ids, item.(*pure.Object).At("id"))
+	}
+	answer.Delete("items")
+	answer.Set("ids", ids)
+	return vectors.Value(answer)
+}
+
+func list(t *testing.T, value any) []any {
+	t.Helper()
+	items, ok := value.([]any)
+	if !ok {
+		t.Fatalf("no list: %s", pure.Text(value))
+	}
+	return items
+}
+
+func object(t *testing.T, value any) *pure.Object {
+	t.Helper()
+	o, ok := value.(*pure.Object)
+	if !ok {
+		t.Fatalf("no object: %s", pure.Text(value))
+	}
+	return o
+}
+
+func joined(parts ...string) string {
+	return strings.Join(slices.DeleteFunc(parts, func(p string) bool { return p == "" }), "&")
+}
+
+func parameter(t *testing.T, request, name string) (string, bool) {
+	t.Helper()
+	values, err := url.ParseQuery(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	value, ok := values[name]
+	if !ok {
+		return "", false
+	}
+	return value[0], true
+}
+
+// pageOf is the part of a full order that a page shows.
+func pageOf(t *testing.T, ids []any, page string, size int) []any {
+	t.Helper()
+	number := func(name string, fallback int) int {
+		text, ok := parameter(t, page, name)
+		if !ok {
+			return fallback
+		}
+		n, err := strconv.Atoi(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	at, size := (number("page", 1)-1)*number("pageSize", size), number("pageSize", size)
+	if at >= len(ids) {
+		return []any{}
+	}
+	return ids[at:min(len(ids), at+size)]
+}
+
+// places are the sort order and the page of every request of a product suite: those of the sample, or all of them.
+func places(t *testing.T, suite vectors.Suite, sample bool, count func(vectors.Case) (int, int)) [][3]int {
+	t.Helper()
+	var out [][3]int
+	if sample {
+		for _, raw := range list(t, suite.Data.At("sample")) {
+			s := object(t, raw)
+			at := slices.IndexFunc(suite.Cases, func(c vectors.Case) bool { return c.ID == s.At("case") })
+			if at < 0 {
+				t.Fatalf("no case %s", pure.Text(s.At("case")))
+			}
+			out = append(out, [3]int{at, int(vectors.Int(t, s, "order")), int(vectors.Int(t, s, "page"))})
+		}
+		return out
+	}
+	for i, c := range suite.Cases {
+		orders, pages := count(c)
+		for o := range orders {
+			for p := range pages {
+				out = append(out, [3]int{i, o, p})
+			}
+		}
+	}
+	return out
+}
+
+func withRequest(input *pure.Object, request string) *pure.Object {
+	out := pure.Clone(input).(*pure.Object)
+	out.Set("request", request)
+	return out
+}
+
+// simple runs a suite whose cases name their query, their rows and their request.
+func simple(t *testing.T, suiteName string) {
+	suite := vectors.Load(t, suiteName, []string{"query", "rows", "request"}, refusal)
+	dbs := map[string]*mongo.Database{}
+	vectors.Check(t, suiteName, suite.Cases, func(c vectors.Case) any {
+		name := vectors.Text(t, c.Input, "rows")
+		if dbs[name] == nil {
+			dbs[name] = filled(t, list(t, suite.Data.At(name)))
+		}
+		return asked(t, dbs[name], vectors.Text(t, c.Input, "query"), vectors.Text(t, c.Input, "request"))
+	})
+}
+
+// blueprint-test: V.list
+func TestVList(t *testing.T) { simple(t, "list") }
+
+// blueprint-test: V.search-cases
+func TestVSearchCases(t *testing.T) { simple(t, "search-cases") }
+
+func listProduct(t *testing.T, sample bool) {
+	suite := vectors.Load(t, "list-product", []string{"query", "filter"}, nil)
+	orders, pages := list(t, suite.Data.At("orders")), list(t, suite.Data.At("pages"))
+	var requests []vectors.Case
+	for _, at := range places(t, suite, sample, func(vectors.Case) (int, int) { return len(orders), len(pages) }) {
+		c := suite.Cases[at[0]]
+		page := pages[at[2]].(string)
+		request := joined(vectors.Text(t, c.Input, "filter"), orders[at[1]].(string), page)
+		all := object(t, c.Expect.At("value"))
+		want := pure.NewObject("total", all.At("total"), "ids", pageOf(t, list(t, list(t, all.At("ids"))[at[1]]), page, 10))
+		requests = append(requests, vectors.Case{ID: fmt.Sprintf("%s %s", c.ID, request), Input: withRequest(c.Input, request), Expect: vectors.Value(want)})
+	}
+	db := filled(t, list(t, suite.Data.At("rows")))
+	vectors.Check(t, "list-product", requests, func(c vectors.Case) any {
+		return asked(t, db, vectors.Text(t, c.Input, "query"), vectors.Text(t, c.Input, "request"))
+	})
+}
+
+// blueprint-test: V.list-product-sample
+func TestVListProductSample(t *testing.T) { listProduct(t, true) }
+
+// blueprint-test: V.list-product
+func TestVListProduct(t *testing.T) { listProduct(t, false) }
+
+func searchProduct(t *testing.T, sample bool) {
+	suite := vectors.Load(t, "search", []string{"query", "words", "filter"}, nil)
+	data := suite.Data
+	of := func(part, name string) []any { return list(t, object(t, data.At(part)).At(name)) }
+	count := func(c vectors.Case) (int, int) {
+		name := vectors.Text(t, c.Input, "query")
+		return len(of("orders", name)), len(of("pages", name))
+	}
+	var requests []vectors.Case
+	for _, at := range places(t, suite, sample, count) {
+		c := suite.Cases[at[0]]
+		name := vectors.Text(t, c.Input, "query")
+		order, page := of("orders", name)[at[1]].(string), of("pages", name)[at[2]].(string)
+		all := object(t, c.Expect.At("value"))
+		ids := pageOf(t, list(t, list(t, all.At("ids"))[at[1]]), page, 15)
+		want := pure.NewObject("total", all.At("total"), "ids", ids)
+		if facets, ok := all.Get("facets"); ok {
+			want.Set("facets", facets)
+		}
+		near, hasNear := parameter(t, order, "near")
+		words, _ := parameter(t, vectors.Text(t, c.Input, "words"), "q")
+		if hasNear || len(pure.Words(words)) > 0 {
+			hits := make([]any, 0, len(ids))
+			for _, id := range ids {
+				byID, _ := all.At("matchedIn").(*pure.Object)
+				matched, ok := byID.Get(id.(string))
+				if !ok {
+					matched = []any{}
+				}
+				hit := pure.NewObject("matchedIn", matched)
+				if hasNear {
+					hit.Set("distance", object(t, object(t, data.At("distances")).At(near)).At(id.(string)))
+				}
+				hits = append(hits, hit)
+			}
+			want.Set("hits", hits)
+		}
+		request := joined(vectors.Text(t, c.Input, "words"), vectors.Text(t, c.Input, "filter"), order, page)
+		requests = append(requests, vectors.Case{ID: c.ID + " " + request, Input: withRequest(c.Input, request), Expect: vectors.Value(want)})
+	}
+	db := filled(t, list(t, data.At("rows")))
+	vectors.Check(t, "search", requests, func(c vectors.Case) any {
+		return asked(t, db, vectors.Text(t, c.Input, "query"), vectors.Text(t, c.Input, "request"))
+	})
+}
+
+// blueprint-test: V.search-sample
+func TestVSearchSample(t *testing.T) { searchProduct(t, true) }
+
+// blueprint-test: V.search
+func TestVSearch(t *testing.T) { searchProduct(t, false) }

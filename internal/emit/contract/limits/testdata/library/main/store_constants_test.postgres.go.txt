@@ -1,0 +1,24 @@
+package main
+
+import (
+	"testing"
+
+	"__MODULE__/esdm"
+)
+
+func limStoreConstants(t *testing.T) {
+	limSame(t, "READ_DEADLINE_MS", limMs(esdm.ReadDeadline), int64(10_000))
+	limSame(t, "WRITE_DEADLINE_MS", limMs(esdm.WriteDeadline), int64(20_000))
+	limSame(t, "PG_CONNECT_TIMEOUT_MS", limMs(esdm.PgConnectTimeout), int64(5_000))
+	limSame(t, "FEED_PAGE", esdm.FeedPage, 100)
+	limSame(t, "FEED_PAGE_BYTES", esdm.FeedPageBytes, 8_388_608)
+	limSame(t, "POLL_INTERVAL_MS", limMs(esdm.Poll), int64(2_000))
+	limSame(t, "APPEND_BATCH", esdm.AppendBatch, 32)
+	limSame(t, "APPEND_LOCK", esdm.AppendLock, 4711)
+	limSame(t, "SCHEMA_LOCK", esdm.SchemaLock, 4712)
+	limSame(t, "SCHEMA_LOCK_TIMEOUT_MS", limMs(esdm.SchemaLockTimeout), int64(2_000))
+	limSame(t, "IDLE_TRANSACTION_MS", limMs(esdm.IdleTransaction), int64(5_000))
+	limSame(t, "VERIFY_PAGE", esdm.VerifyPage, 5_000)
+	limSame(t, "PG connections for commands and reads", esdm.PgPool, 10)
+	limSame(t, "PG connections for feeds", esdm.FeedConnections, 3)
+}

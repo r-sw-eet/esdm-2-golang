@@ -1,0 +1,88 @@
+# The order to invoice chain of four policies, with the guards of the lifecycles on the way.
+app: factory
+steps:
+  - name: place-o1
+    post: sales/place-order
+    body: { customer: "ACME", product: "gear", quantity: 3 }
+    capture: O1
+  - name: review-o1
+    post: sales/review-order
+    body: { id: "$O1", creditOk: true }
+  - name: confirm-o1
+    post: sales/confirm-order
+    body: { id: "$O1" }
+  - name: work-order-opened
+    get: production/list-workorders
+    poll: true
+    capture: W1
+  - name: confirm-o1-again
+    post: sales/confirm-order
+    body: { id: "$O1" }
+  - name: start-w1
+    post: production/start-production
+    body: { id: "$W1" }
+  - name: finish-w1
+    post: production/finish-production
+    body: { id: "$W1" }
+  - name: inspection-started
+    get: quality/list-inspections
+    poll: true
+    capture: I1
+  - name: record-defects
+    post: quality/record-inspection
+    body: { id: "$I1", defects: 2 }
+  - name: pass-with-defects
+    post: quality/pass-inspection
+    body: { id: "$I1" }
+  - name: rework
+    post: quality/rework
+    body: { id: "$I1" }
+  - name: record-clean
+    post: quality/record-inspection
+    body: { id: "$I1", defects: 0 }
+  - name: pass
+    post: quality/pass-inspection
+    body: { id: "$I1" }
+  - name: shipment-created
+    get: warehouse/list-shipments
+    poll: true
+    capture: S1
+  - name: pack
+    post: warehouse/pack-shipment
+    body: { id: "$S1", weight: 12.5 }
+  - name: ship
+    post: warehouse/ship-shipment
+    body: { id: "$S1" }
+  - name: invoice-raised
+    get: accounting/list-invoices
+    poll: true
+    capture: N1
+  - name: price
+    post: accounting/price-invoice
+    body: { id: "$N1", amount: 99.9 }
+  - name: pay
+    post: accounting/record-payment
+    body: { id: "$N1", paidAmount: 99.9 }
+  - name: settle
+    post: accounting/settle-invoice
+    body: { id: "$N1" }
+  - name: place-o2
+    post: sales/place-order
+    body: { customer: "Initech", product: "stapler", quantity: 1 }
+    capture: O2
+  - name: review-o2
+    post: sales/review-order
+    body: { id: "$O2", creditOk: false }
+  - name: confirm-o2
+    post: sales/confirm-order
+    body: { id: "$O2" }
+  - name: reject-o2
+    post: sales/reject-order
+    body: { id: "$O2" }
+checkpoints:
+  - get: sales/list-orders
+  - get: production/list-workorders
+  - get: quality/list-inspections
+  - get: warehouse/list-shipments
+  - get: accounting/list-invoices
+  - get: "accounting/get-invoice?id=$N1"

@@ -1,0 +1,370 @@
+package esdm
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"net"
+	"net/url"
+	"os"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+)
+
+// limProxy stands in front of the PostgreSQL of the tests and passes bytes on until it is held: then it passes nothing
+// on, in either direction, until it is opened again, and the connections stay open.
+type limProxy struct {
+	mu   sync.Mutex
+	open *sync.Cond
+	held bool
+	// from holds the proxy at the first bytes from the app that have this text.
+	from string
+}
+
+func limProxyBefore(t *testing.T, database string) (*limProxy, string) {
+	t.Helper()
+	parsed, err := url.Parse(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &limProxy{}
+	p.open = sync.NewCond(&p.mu)
+	t.Cleanup(func() {
+		p.release()
+		_ = listener.Close()
+	})
+	host := parsed.Host
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go p.pipe(conn, host)
+		}
+	}()
+	parsed.Host = listener.Addr().String()
+	return p, parsed.String()
+}
+
+func (p *limProxy) hold() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.held = true
+}
+
+func (p *limProxy) holdFrom(text string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.from = text
+}
+
+func (p *limProxy) release() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.held, p.from = false, ""
+	p.open.Broadcast()
+}
+
+// pass waits while the proxy is held.
+func (p *limProxy) pass(fromApp bool, part []byte) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if fromApp && p.from != "" && bytes.Contains(part, []byte(p.from)) {
+		p.held = true
+	}
+	for p.held {
+		p.open.Wait()
+	}
+}
+
+func (p *limProxy) pipe(conn net.Conn, host string) {
+	defer conn.Close()
+	upstream, err := net.Dial("tcp", host)
+	if err != nil {
+		return
+	}
+	defer upstream.Close()
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			_ = conn.Close()
+			_ = upstream.Close()
+		})
+	}
+	carry := func(from, to net.Conn, fromApp bool) {
+		defer stop()
+		buf := make([]byte, 256*1024)
+		for {
+			n, err := from.Read(buf)
+			if n > 0 {
+				p.pass(fromApp, buf[:n])
+				if _, err := to.Write(buf[:n]); err != nil {
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}
+	go carry(conn, upstream, true)
+	carry(upstream, conn, false)
+}
+
+var limCalls = []string{"feed", "load", "head", "boundary", "append", "recent", "probe", "verify"}
+
+// limCall is one call of the store by name, as pgCall, and the probe and verify.
+func limCall(store *Store, name, subject string) error {
+	switch name {
+	case "probe":
+		return limFailure(store.Probe(context.Background()))
+	case "verify":
+		_, err := store.Verify(context.Background())
+		return err
+	}
+	_, err := pgCall(store, name, subject)
+	return err
+}
+
+func limHeads(t *testing.T, store *Store, count int) {
+	t.Helper()
+	var wg sync.WaitGroup
+	for range count {
+		wg.Go(func() { _, _ = store.Head(context.Background()) })
+	}
+	wg.Wait()
+}
+
+func TestSilentPostgresEndsTheCall(t *testing.T) {
+	database, _ := preparedDatabase(t)
+	proxy, through := limProxyBefore(t, database)
+	store := pgStoreAt(t, through)
+	if err := put(store, "/row/1"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range limCalls {
+		if err := limCall(store, name, "/row/2"); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	// Every later call finds an open connection: a new one would end at the shorter bound of the handshake.
+	limHeads(t, store, 40)
+	for _, name := range []string{"feed", "append"} {
+		if err := limCall(store, name, "/row/3"); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	limHeads(t, store, 40)
+	time.Sleep(200 * time.Millisecond)
+	proxy.hold()
+	kinds := make([]string, len(limCalls))
+	took := make([]time.Duration, len(limCalls))
+	var wg sync.WaitGroup
+	for i, name := range limCalls {
+		wg.Go(func() { kinds[i], took[i] = limJudged(func() error { return limCall(store, name, "/row/4") }) })
+	}
+	wg.Wait()
+	proxy.release()
+	for i, name := range limCalls {
+		most := 19 * time.Second
+		if name == "append" {
+			most = 35 * time.Second
+		}
+		if kinds[i] != "transient" || took[i] < 9900*time.Millisecond || took[i] >= most {
+			t.Errorf("%s: %s after %s", name, kinds[i], took[i])
+		}
+	}
+	for _, name := range limCalls {
+		if err := limCall(store, name, "/row/5"); err != nil {
+			t.Errorf("%s after the silence: %v", name, err)
+		}
+	}
+}
+
+func TestSilentPostgresEndsTheSchemaChange(t *testing.T) {
+	ctx := context.Background()
+	proxy, through := limProxyBefore(t, database(t))
+	proxy.holdFrom("CREATE TABLE")
+	store := pgStoreAt(t, through)
+	kind, took := limJudged(func() error { return limFailure(store.Prepare(ctx)) })
+	if kind != "transient" || took < 19900*time.Millisecond || took >= 35*time.Second {
+		t.Fatalf("the schema change: %s after %s", kind, took)
+	}
+	proxy.release()
+	booted := pgStoreAt(t, through)
+	kitEventually(t, "the app boots", func() bool { return booted.Probe(ctx) == nil })
+	if err := put(booted, "/row/1"); err != nil {
+		t.Fatal(err)
+	}
+	if events, err := booted.Events(ctx, "/", true); err != nil || len(events) != 1 {
+		t.Fatalf("%d events: %v", len(events), err)
+	}
+}
+
+func TestAppendWaitsForTheLockUpTo20Seconds(t *testing.T) {
+	if os.Getenv("ESDM_FULL") == "" {
+		t.Skip("full tier: ESDM_FULL=1")
+	}
+	ctx := context.Background()
+	database, store := preparedDatabase(t)
+	admin := pgAdmin(t, database)
+	for _, c := range []struct {
+		hold     time.Duration
+		want     string
+		from, to time.Duration
+	}{{13 * time.Second, "ok", 12 * time.Second, 16 * time.Second}, {60 * time.Second, "transient", 19900 * time.Millisecond, 35 * time.Second}} {
+		holding, err := admin.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := holding.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", int64(AppendLock)); err != nil {
+			t.Fatal(err)
+		}
+		stop, freed := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(freed)
+			select {
+			case <-time.After(c.hold):
+			case <-stop:
+			}
+			_ = holding.Rollback(ctx)
+		}()
+		kind, took := limJudged(func() error { return put(store, fmt.Sprintf("/row/%d", c.hold/time.Second)) })
+		close(stop)
+		<-freed
+		if kind != c.want || took < c.from || took >= c.to {
+			t.Fatalf("behind a lock of %s: %s after %s", c.hold, kind, took)
+		}
+	}
+	events, err := store.Events(ctx, "/row/13", false)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("the append behind the lock: %v %v", events, err)
+	}
+}
+
+func TestPostgresAppendIsOneRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	database, _ := preparedDatabase(t)
+	proxy, through := pgBefore(t, database, nil)
+	store := pgStoreAt(t, through)
+	// The first append prepares its statement on the connection, later ones only run it.
+	if err := put(store, "/row/0"); err != nil {
+		t.Fatal(err)
+	}
+	listener := pgAdmin(t, database)
+	if _, err := listener.Exec(ctx, "LISTEN eventstore"); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var turns []bool
+	proxy.setRule(func(fromApp bool, part []byte) kitAct {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(turns) == 0 || turns[len(turns)-1] != fromApp {
+			turns = append(turns, fromApp)
+		}
+		return passAll
+	})
+	if err := put(store, "/row/1"); err != nil {
+		t.Fatal(err)
+	}
+	proxy.setRule(nil)
+	mu.Lock()
+	if !slices.Equal(turns, []bool{true, false}) {
+		t.Fatalf("the turns of the append (true: from the app) %v", turns)
+	}
+	mu.Unlock()
+	waiting, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if _, err := listener.WaitForNotification(waiting); err != nil {
+		t.Fatalf("no notification: %v", err)
+	}
+	// The notification comes with the commit, so the row is there.
+	var head int64
+	if err := listener.QueryRow(ctx, "SELECT MAX(id) FROM eventstore").Scan(&head); err != nil || head != 2 {
+		t.Fatalf("the head %d: %v", head, err)
+	}
+}
+
+// limSeen is how many events a follower handled.
+func limSeen(f *follower) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.seen)
+}
+
+func TestAppendWakesAnIdleFeed(t *testing.T) {
+	ctx := context.Background()
+	database, store := preparedDatabase(t)
+	poll = 10 * time.Minute
+	t.Cleanup(func() { poll = Poll })
+	feed := followStore(t, store)
+	feed.run.until("running")
+	// Another process writes, so only the notification can wake the feed.
+	other := pgStoreAt(t, database)
+	admin := pgAdmin(t, database)
+	kitEventually(t, "the feed listens", func() bool {
+		var listening int64
+		err := admin.QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND query = 'LISTEN eventstore'").Scan(&listening)
+		return err == nil && listening == 1
+	})
+	time.Sleep(500 * time.Millisecond)
+	for n := 1; n <= 5; n++ {
+		time.Sleep(50 * time.Millisecond)
+		from := time.Now()
+		if err := put(other, "/row/1"); err != nil {
+			t.Fatal(err)
+		}
+		kitEventually(t, "the event", func() bool { return limSeen(feed) == n })
+		if took := time.Since(from); took >= 5*time.Second {
+			t.Fatalf("event %d handled after %s", n, took)
+		}
+	}
+}
+
+func TestFeedsShareThreeConnections(t *testing.T) {
+	ctx := context.Background()
+	database, store := preparedDatabase(t)
+	var feeds []*follower
+	for range 11 {
+		feeds = append(feeds, followStore(t, store))
+	}
+	for _, feed := range feeds {
+		feed.run.until("running")
+	}
+	time.Sleep(3 * time.Second)
+	from := time.Now()
+	for n := 1; n <= 11; n++ {
+		if err := put(store, fmt.Sprintf("/row/%d", n)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, feed := range feeds {
+		kitEventually(t, "11 events", func() bool { return limSeen(feed) == 11 })
+	}
+	if took := time.Since(from); took >= 5*time.Second {
+		t.Fatalf("handled after %s", took)
+	}
+	admin := pgAdmin(t, database)
+	count := func(where string) int64 {
+		var n int64
+		query := "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()" + where
+		if err := admin.QueryRow(ctx, query).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if held := count(""); held > PgPool+FeedConnections+1 {
+		t.Fatalf("the worker holds %d connections", held)
+	}
+	if reads := count(" AND query LIKE '%WITH RECURSIVE ids AS%'"); reads > FeedConnections {
+		t.Fatalf("the feeds read on %d connections", reads)
+	}
+}

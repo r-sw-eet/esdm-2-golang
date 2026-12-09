@@ -1,0 +1,273 @@
+package esdm
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os/exec"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+)
+
+func TestLiveIndexConflictIsMisconfigured(t *testing.T) {
+	rows := kitDB(t).Collection("probe")
+	index := func(keys bson.D, name string) mongo.IndexModel {
+		return mongo.IndexModel{Keys: keys, Options: options.Index().SetName(name)}
+	}
+	if _, err := rows.Indexes().CreateOne(context.Background(), index(bson.D{{Key: "a", Value: 1}}, "by_a")); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		keys bson.D
+		name string
+		code int
+	}{{bson.D{{Key: "b", Value: 1}}, "by_a", 86}, {bson.D{{Key: "a", Value: 1}}, "a_again", 85}} {
+		_, err := rows.Indexes().CreateOne(context.Background(), index(c.keys, c.name))
+		var refused mongo.CommandError
+		if !errors.As(err, &refused) || int(refused.Code) != c.code {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if got := told(Classify(err)); got != "misconfigured" {
+			t.Fatalf("%s: %s", c.name, got)
+		}
+	}
+}
+
+func TestIndexConflictCode68IsMisconfigured(t *testing.T) {
+	if got := told(Classify(mongoServerError(t, 68, nil))); got != "misconfigured" {
+		t.Fatal(got)
+	}
+}
+
+func TestMongoBoundsAreSet(t *testing.T) {
+	o := ReadStoreOptions("mongodb://127.0.0.1")
+	if o.MaxPoolSize == nil || *o.MaxPoolSize != 100 || o.ServerSelectionTimeout == nil || *o.ServerSelectionTimeout != 5*time.Second ||
+		o.MaxConnIdleTime == nil || *o.MaxConnIdleTime != 30*time.Second || o.ConnectTimeout == nil || *o.ConnectTimeout != 10*time.Second {
+		t.Fatalf("pool %v, selection %v, idle %v, connect %v", o.MaxPoolSize, o.ServerSelectionTimeout, o.MaxConnIdleTime, o.ConnectTimeout)
+	}
+	// The driver has no socket or pool-wait timeout: every call is bounded as a whole by its context.
+	ctx, cancel := Answered(context.Background())
+	defer cancel()
+	if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > 10*time.Second || time.Until(deadline) < 9*time.Second {
+		t.Fatalf("the deadline of a call: %v", deadline)
+	}
+}
+
+// kitWrapped is an error with a text and a cause.
+type kitWrapped struct {
+	message string
+	cause   error
+}
+
+func (e kitWrapped) Error() string { return e.message }
+func (e kitWrapped) Unwrap() error { return e.cause }
+
+// kitUnreadable is a cause that panics when it is read.
+type kitUnreadable struct{}
+
+func (kitUnreadable) Error() string { panic("not to be read") }
+
+func TestUnreadableCauseIsFatal(t *testing.T) {
+	chain := func(behind error) error {
+		refused := &net.OpError{Op: "dial", Net: "tcp", Err: kitWrapped{"connection refused", behind}}
+		return kitWrapped{"send failed", refused}
+	}
+	if got := told(Classify(chain(syscall.ECONNREFUSED))); got != "transient" {
+		t.Fatalf("a refused connection is %s", got)
+	}
+	failure := Classify(chain(kitUnreadable{}))
+	if told(failure) != "counted" || failure.Message != "unreadable error" || UnreadableError != "unreadable error" {
+		t.Fatalf("%s: %q", told(failure), failure.Message)
+	}
+}
+
+func TestUnexpectedErrorIsTheFixed500(t *testing.T) {
+	log := kitRecorded(t)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/fails", Command(func(*http.Request, any) (any, *APIError) { return nil, Internal("secret-text") }))
+	mux.HandleFunc("/panics", func(http.ResponseWriter, *http.Request) { panic("secret-text") })
+	handler := Correlated(Recovered(mux))
+	for n, path := range []string{"/fails", "/panics"} {
+		answer := httptest.NewRecorder()
+		handler.ServeHTTP(answer, httptest.NewRequest(http.MethodPost, path, strings.NewReader("{}")))
+		if want := `{"error":"INTERNAL_SERVER_ERROR","message":"Internal server error","details":{"errorCode":"INTERNAL_SERVER_ERROR"}}`; answer.Code != 500 || answer.Body.String() != want {
+			t.Fatalf("%s: %d %q", path, answer.Code, answer.Body.String())
+		}
+		if got := critical(log, "secret-text"); got != n+1 {
+			t.Fatalf("%s: %d critical lines with the text: %v", path, got, log.Lines())
+		}
+	}
+}
+
+func TestFreshCursorHasNoPosition(t *testing.T) {
+	store := kitFreshStore(t)
+	db := kitDB(t)
+	if err := Ensure(context.Background(), db, store, "rows_1", "rows.rows", Beginning); err != nil {
+		t.Fatal(err)
+	}
+	var stored bson.D
+	if err := db.Collection(Subscriptions).FindOne(context.Background(), bson.D{{Key: "_id", Value: "rows_1"}}).Decode(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if position := Field(stored, "position"); position != nil {
+		t.Fatalf("the position %v", position)
+	}
+	if cursor, err := LoadCursor(context.Background(), db, "rows_1"); err != nil || cursor != nil {
+		t.Fatalf("the cursor %v %v", cursor, err)
+	}
+	if err := store.Append(context.Background(), "/row/1", []Written{{Type: "test.row.a", Payload: NewObject()}}, nil, "corr", nil); err != nil {
+		t.Fatal(err)
+	}
+	first, err := store.Head(context.Background())
+	if err != nil || first == nil || *first != kitFirstPosition {
+		t.Fatalf("the first event is at %v, %v", first, err)
+	}
+	var runs atomic.Int64
+	registry := NewRegistry(db, []string{"rows_1"}, nil)
+	go RunProjection(registry, store, "rows_1", func(StoredEvent) error { runs.Add(1); return nil },
+		func(event StoredEvent) *string { key := "row"; return &key })
+	t.Cleanup(func() { registry.Stopping().End() })
+	kitEventually(t, "the cursor at the first event", func() bool {
+		cursor, err := LoadCursor(context.Background(), db, "rows_1")
+		return err == nil && cursor != nil && *cursor == *first
+	})
+	time.Sleep(300 * time.Millisecond)
+	if runs.Load() != 1 {
+		t.Fatalf("%d runs", runs.Load())
+	}
+}
+
+func TestRenamedSubscriptionKeepsItsCursor(t *testing.T) {
+	const id, older = "policy_block_on_fee_1", "policies.block-on-fee"
+	ctx := context.Background()
+	nine := func(store *Store) {
+		for {
+			head, err := store.Head(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if head != nil && *head >= 9 {
+				return
+			}
+			if err := store.Append(ctx, "/row/1", []Written{{Type: "test.row.a", Payload: NewObject()}}, nil, "corr", nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	store := kitFreshStore(t)
+	nine(store)
+	db := kitDB(t)
+	if _, err := db.Collection("event_handling_progress").InsertOne(ctx, bson.D{{Key: "_id", Value: older}, {Key: "eventId", Value: "7"}}); err != nil {
+		t.Fatal(err)
+	}
+	place := func(db *mongo.Database) {
+		for _, s := range []struct {
+			id, legacy string
+			start      Start
+		}{{"titles_1", "cataloging.titles", Beginning}, {id, older, End}} {
+			if err := Ensure(ctx, db, store, s.id, s.legacy, s.start); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	place(db)
+	cursor := func(db *mongo.Database, id string) string {
+		position, err := LoadCursor(ctx, db, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if position == nil {
+			return "none"
+		}
+		return fmt.Sprint(*position)
+	}
+	if got := cursor(db, id); got != "7" {
+		t.Fatalf("the carried cursor %s", got)
+	}
+	var seen []string
+	registry := NewRegistry(db, []string{id}, nil)
+	ran := make(chan struct{})
+	go func() {
+		defer close(ran)
+		RunProjection(registry, store, id, func(event StoredEvent) error { seen = append(seen, event.ID); return nil },
+			func(StoredEvent) *string { key := "row"; return &key })
+	}()
+	kitEventually(t, "the cursor at 9", func() bool { return cursor(db, id) == "9" })
+	registry.Stopping().End()
+	<-ran
+	place(db)
+	if got := cursor(db, id); got != "9" || fmt.Sprint(seen) != "[8 9]" {
+		t.Fatalf("the cursor %s, handled %v", got, seen)
+	}
+	fresh := kitDB(t)
+	place(fresh)
+	if a, b := cursor(fresh, "titles_1"), cursor(fresh, id); a != "none" || b != "9" {
+		t.Fatalf("without an old cursor: %s and %s", a, b)
+	}
+}
+
+// kitAuthMongo is a MongoDB with access control of this test alone, and its host.
+func kitAuthMongo(t *testing.T) string {
+	t.Helper()
+	name := kitPrefix() + "-mongo-auth-" + kitHex(4)
+	docker := func(args ...string) string {
+		out, err := exec.Command("docker", args...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("docker %s: %v\n%s", args[0], err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	docker("run", "-d", "--rm", "--name", name, "-p", "127.0.0.1::27017", "--tmpfs", "/data/db", "-e", "MONGO_INITDB_ROOT_USERNAME=root",
+		"-e", "MONGO_INITDB_ROOT_PASSWORD=pw", "mongo:7")
+	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", "-v", name).Run() })
+	host := strings.Split(docker("port", name, "27017/tcp"), "\n")[0]
+	kitEventually(t, "the MongoDB with a login", func() bool {
+		client, err := mongo.Connect(options.Client().ApplyURI("mongodb://root:pw@" + host).SetServerSelectionTimeout(time.Second))
+		if err != nil {
+			return false
+		}
+		defer func() { _ = client.Disconnect(context.Background()) }()
+		return client.Database("admin").RunCommand(context.Background(), bson.D{{Key: "ping", Value: 1}}).Err() == nil
+	})
+	return host
+}
+
+func TestReadStoreProbeNeedsTheLogin(t *testing.T) {
+	host := kitAuthMongo(t)
+	admin, err := mongo.Connect(options.Client().ApplyURI("mongodb://root:pw@" + host))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = admin.Disconnect(context.Background()) }()
+	create := bson.D{{Key: "createUser", Value: "elsewhere"}, {Key: "pwd", Value: "pw"},
+		{Key: "roles", Value: bson.A{bson.D{{Key: "role", Value: "read"}, {Key: "db", Value: "elsewhere"}}}}}
+	if err := admin.Database("admin").RunCommand(context.Background(), create).Err(); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		url    string
+		passes bool
+	}{{"mongodb://root:pw@" + host, true}, {"mongodb://" + host, false}, {"mongodb://root:wrong@" + host, false}, {"mongodb://elsewhere:pw@" + host, false}} {
+		read, err := OpenReadStore(c.url, "app")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		failure := read.Probe(ctx)
+		cancel()
+		read.Close()
+		if c.passes != (failure == nil) || !c.passes && !failure.Misconfigured {
+			t.Fatalf("%s: %+v", c.url, failure)
+		}
+	}
+}

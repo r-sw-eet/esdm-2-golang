@@ -1,0 +1,238 @@
+package dcb_test
+
+// The live tests of the boundaries and bound commands of examples/courses inside its generated app.
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+
+	"__MODULE__/dcb"
+	"__MODULE__/enrolment"
+	"__MODULE__/esdm"
+)
+
+func course(t *testing.T, store *esdm.Store, seats int) string {
+	t.Helper()
+	return send(t, store, enrolment.AcceptOpenCourse, fmt.Sprintf(`{"title":"Yoga","seats":%d}`, seats)).id(t)
+}
+
+func book(t *testing.T, store *esdm.Store, course, student string) answer {
+	t.Helper()
+	return send(t, store, enrolment.AcceptBookSeat, fmt.Sprintf(`{"course":%q,"student":%q,"price":10}`, course, student))
+}
+
+func release(t *testing.T, store *esdm.Store, course, student string) answer {
+	t.Helper()
+	return send(t, store, enrolment.AcceptReleaseSeat, fmt.Sprintf(`{"course":%q,"student":%q}`, course, student))
+}
+
+// bookings are the stored bookings of a course.
+func bookings(t *testing.T, store *esdm.Store, course string) []esdm.StoredEvent {
+	t.Helper()
+	events, err := store.Recent(context.Background(), 2000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []esdm.StoredEvent
+	for _, e := range events {
+		if (e.Type == "courses.enrolment.seat-booked" || e.Type == "courses.enrolment.guest-booked") && e.PayloadObject().At("course") == course {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func TestBoundCommandWritesItsOwnStream(t *testing.T) {
+	store := liveStore(t)
+	id := course(t, store, 3)
+	got := book(t, store, id, "s1")
+	booking := got.id(t)
+	if got.body.Len() != 1 {
+		t.Errorf("the answer is not exactly {id}: %s", esdm.Text(got.body))
+	}
+	events := stored(t, store, "/enrolment/"+booking)
+	if len(events) != 1 || events[0].Type != "courses.enrolment.seat-booked" {
+		t.Fatalf("stream /enrolment/%s: %v", booking, events)
+	}
+	if p := events[0].PayloadObject(); p.At("booking") != booking || p.At("channel") != "web" {
+		t.Errorf("payload %s", esdm.Text(p))
+	}
+	missing := book(t, store, "none-"+nonce, "s1")
+	if missing.told() != "409 INVARIANT_VIOLATION the-course-exists" || missing.body.At("message") != "book-seat breaks the-course-exists of booking" {
+		t.Errorf("unknown course: %s", esdm.Text(missing.body))
+	}
+	again := book(t, store, id, "s1")
+	if again.told() != "409 INVARIANT_VIOLATION one-seat-at-a-time" || again.body.At("details").(*esdm.Object).At("boundary") != "one-seat-per-student" {
+		t.Errorf("a second seat: %s", esdm.Text(again.body))
+	}
+}
+
+func TestLastSeatGoesToOneOfEight(t *testing.T) {
+	store := liveStore(t)
+	id := course(t, store, 1)
+	var arrived atomic.Int64
+	var seen sync.Map
+	all := make(chan struct{})
+	esdm.SetAppendBegins(func(subject string) {
+		if _, again := seen.LoadOrStore(subject, true); again {
+			return
+		}
+		if arrived.Add(1) == 8 {
+			close(all)
+		}
+		select {
+		case <-all:
+		case <-time.After(20 * time.Second):
+		}
+	})
+	t.Cleanup(func() { esdm.SetAppendBegins(nil) })
+	answers := make([]answer, 8)
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Go(func() {
+			run := enrolment.AcceptBookSeat
+			if i%2 == 1 {
+				run = enrolment.AcceptBookGuest
+			}
+			answers[i] = send(t, store, run, fmt.Sprintf(`{"course":%q,"student":"s%d","price":10}`, id, i))
+		})
+	}
+	wg.Wait()
+	won := 0
+	for _, a := range answers {
+		switch told := a.told(); {
+		case told == "200":
+			won++
+		case a.status == 409 && slices.Contains([]any{"INVARIANT_VIOLATION", "CONCURRENT_WRITE"}, a.body.At("details").(*esdm.Object).At("errorCode")):
+		default:
+			t.Errorf("answer %s", esdm.Text(a.body))
+		}
+	}
+	if n := len(bookings(t, store, id)); won != 1 || n != 1 {
+		t.Errorf("%d won, %d stored", won, n)
+	}
+}
+
+func TestEachFreeStandingEventInsertsItsRow(t *testing.T) {
+	store := liveStore(t)
+	uri := os.Getenv("ESDM_IT_MONGO_URL")
+	if uri == "" {
+		t.Skip("ESDM_IT_MONGO_URL is not set")
+	}
+	client, err := mongo.Connect(options.Client().ApplyURI(uri))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := client.Database("dcb_rows_" + nonce)
+	t.Cleanup(func() {
+		_ = db.Drop(context.Background())
+		_ = client.Disconnect(context.Background())
+	})
+	id := course(t, store, 5)
+	guest := send(t, store, enrolment.AcceptBookGuest, fmt.Sprintf(`{"course":%q,"student":"g"}`, id)).id(t)
+	seat := book(t, store, id, "s").id(t)
+	for _, booking := range []string{guest, seat} {
+		for _, e := range stored(t, store, "/enrolment/"+booking) {
+			if err := enrolment.ProjectBookings(context.Background(), db, e); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	cursor, err := db.Collection("rm_bookings").Find(context.Background(), bson.M{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []bson.M
+	if err := cursor.All(context.Background(), &rows); err != nil {
+		t.Fatal(err)
+	}
+	var ids []any
+	for _, row := range rows {
+		ids = append(ids, row["booking"])
+	}
+	if len(rows) != 2 || !slices.Contains(ids, any(guest)) || !slices.Contains(ids, any(seat)) {
+		t.Errorf("rows %v, ids %s and %s", rows, guest, seat)
+	}
+}
+
+func TestEventDefaultStandsIn(t *testing.T) {
+	store := liveStore(t)
+	id := course(t, store, 5)
+	var prices []string
+	for _, body := range []string{fmt.Sprintf(`{"course":%q,"student":"a"}`, id), fmt.Sprintf(`{"course":%q,"student":"b","price":7}`, id)} {
+		booking := send(t, store, enrolment.AcceptBookGuest, body).id(t)
+		prices = append(prices, esdm.Text(stored(t, store, "/enrolment/"+booking)[0].PayloadObject().At("price")))
+	}
+	if fmt.Sprint(prices) != "[0 7]" {
+		t.Errorf("prices %v", prices)
+	}
+}
+
+func TestAllowedCommandRepairsABoundary(t *testing.T) {
+	store := liveStore(t)
+	id := course(t, store, 1)
+	for i := 1; i <= 3; i++ {
+		booking := fmt.Sprintf("b%s-%d", nonce, i)
+		data := esdm.NewObject("booking", booking, "course", id, "student", fmt.Sprintf("s%d", i), "price", esdm.Number(10), "channel", "web")
+		if err := fact(t, store, "/enrolment/"+booking, "courses.enrolment.seat-booked", data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := []string{release(t, store, id, "s1").told(), book(t, store, id, "s4").told(), release(t, store, id, "s9").told(),
+		release(t, store, id, "s2").told(), release(t, store, id, "s3").told()}
+	want := []string{"200", "409 INVARIANT_VIOLATION no-more-students-than-seats", "409 INVARIANT_VIOLATION only-a-booked-seat-is-released", "200", "200"}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %v", got)
+	}
+}
+
+func TestTwentyBookingsOnTwentySeats(t *testing.T) {
+	store := liveStore(t)
+	id := course(t, store, 20)
+	answers := make([]string, 20)
+	var wg sync.WaitGroup
+	for i := range 20 {
+		wg.Go(func() { answers[i] = book(t, store, id, fmt.Sprintf("s%d", i)).told() })
+	}
+	wg.Wait()
+	for i, a := range answers {
+		if a != "200" {
+			t.Errorf("booking %d: %s", i, a)
+		}
+	}
+	if n := len(bookings(t, store, id)); n != 20 {
+		t.Errorf("%d stored", n)
+	}
+	if got := book(t, store, id, "s20").told(); got != "409 INVARIANT_VIOLATION no-more-students-than-seats" {
+		t.Errorf("the 21st: %s", got)
+	}
+}
+
+func TestOneReadForAllBoundaries(t *testing.T) {
+	store := liveStore(t)
+	id := course(t, store, 5)
+	var mu sync.Mutex
+	reads := map[string]int{}
+	dcb.SetReadBegins(func(what string) {
+		mu.Lock()
+		defer mu.Unlock()
+		reads[what]++
+	})
+	t.Cleanup(func() { dcb.SetReadBegins(nil) })
+	if got := book(t, store, id, "s1").told(); got != "200" {
+		t.Fatal(got)
+	}
+	if reads["head"] != 1 || reads["query"] != 1 {
+		t.Errorf("reads %v", reads)
+	}
+}

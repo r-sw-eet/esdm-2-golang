@@ -1,0 +1,950 @@
+package process_test
+
+// The engine of loan-watch on a read store of its own, with steps and sends that do what a test says. The tests are an
+// outside package of process: the manager they wrap imports process itself.
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/event"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+
+	"library/circulation"
+	"library/esdm"
+	"library/managers"
+	"library/process"
+)
+
+const (
+	NAME = "loan-watch"
+	PM   = "pm_loan_watch_1"
+)
+
+// Does is what one run of a step or a send does.
+type Does struct {
+	kind int
+	err  error
+}
+
+const (
+	works = iota
+	fails
+	panics
+	// unreadable is a panic whose value has no text.
+	unreadable
+	// losesTheAnswer is a send that takes effect, and whose answer is lost.
+	losesTheAnswer
+)
+
+var (
+	Works          = Does{kind: works}
+	Panics         = Does{kind: panics}
+	Unreadable     = Does{kind: unreadable}
+	LosesTheAnswer = Does{kind: losesTheAnswer}
+)
+
+func Fails(err error) Does { return Does{kind: fails, err: err} }
+
+func Boom() Does { return Fails(esdm.FatalFailure("boom")) }
+
+func Away() Does { return Fails(esdm.TransientFailure("away")) }
+
+func (d Does) run() error {
+	switch d.kind {
+	case fails:
+		return d.err
+	case panics:
+		panic("boom")
+	case unreadable:
+		panic(uint8(7))
+	case losesTheAnswer:
+		return esdm.TransientFailure("no answer")
+	}
+	return nil
+}
+
+// Plan is what happens in turn, then for ever.
+type Plan struct {
+	mu    sync.Mutex
+	turns []Does
+	then  Does
+}
+
+func (p *Plan) Set(turns []Does, then Does) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.turns, p.then = slices.Clone(turns), then
+}
+
+func (p *Plan) next() Does {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.turns) == 0 {
+		return p.then
+	}
+	does := p.turns[0]
+	p.turns = p.turns[1:]
+	return does
+}
+
+// Newest is what the log answers for its newest position, and how often it was asked.
+type Newest struct {
+	mu      sync.Mutex
+	answers func() (*int64, error)
+	asked   int
+}
+
+func (n *Newest) Is(answers func() (*int64, error)) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.answers = answers
+}
+
+func (n *Newest) Asked() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.asked
+}
+
+// Sent is one command as the receiver got it.
+type Sent struct {
+	ID, Command string
+	Data        any
+}
+
+// Acts is loan-watch with a plan for its steps and a receiver for its commands.
+type Acts struct {
+	t            *testing.T
+	Steps, Sends *Plan
+	mu           sync.Mutex
+	stepped      int
+	sent         []Sent
+	// effects are the commands that took effect, each id once.
+	effects []Sent
+	inStep  func()
+	inSend  func()
+	// The step of an event of type slow takes slowFor.
+	slow    string
+	slowFor time.Duration
+	// Really: the commands go to the write side of the app on this store.
+	Really *esdm.Store
+	Head   *Newest
+	// Log answers for the newest event while the test gave Head no answer.
+	Log *esdm.Store
+}
+
+func NewActs(t *testing.T) *Acts {
+	return &Acts{t: t, Steps: &Plan{}, Sends: &Plan{}, Head: &Newest{}}
+}
+
+func (a *Acts) InStep(hook func()) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.inStep = hook
+}
+
+func (a *Acts) InSend(hook func()) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.inSend = hook
+}
+
+func (a *Acts) Slow(eventType string, time time.Duration) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.slow, a.slowFor = eventType, time
+}
+
+func (a *Acts) Stepped() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.stepped
+}
+
+// IDs are the ids of every command sent, in order.
+func (a *Acts) IDs() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	ids := []string{}
+	for _, s := range a.sent {
+		ids = append(ids, s.ID)
+	}
+	return ids
+}
+
+func (a *Acts) SentCommands() []Sent {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.sent)
+}
+
+func (a *Acts) ClearSent() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.sent = nil
+}
+
+func (a *Acts) Effects() []Sent {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.effects)
+}
+
+func (a *Acts) takesEffect(command Sent) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, earlier := range a.effects {
+		if earlier.ID == command.ID {
+			if !same(earlier, command) {
+				a.t.Errorf("a command sent again is another one: %v, then %v", earlier, command)
+			}
+			return
+		}
+	}
+	a.effects = append(a.effects, command)
+}
+
+func (*Acts) Name() string                    { return managers.LoanWatch{}.Name() }
+func (*Acts) Handles(eventType string) bool   { return managers.LoanWatch{}.Handles(eventType) }
+func (*Acts) Starts(eventType string) bool    { return managers.LoanWatch{}.Starts(eventType) }
+func (*Acts) Initial(key string) *esdm.Object { return managers.LoanWatch{}.Initial(key) }
+
+func (*Acts) Key(data *esdm.Object) (string, bool) { return managers.LoanWatch{}.Key(data) }
+
+func (*Acts) Ends(state *esdm.Object) (bool, error) { return managers.LoanWatch{}.Ends(state) }
+
+func (a *Acts) React(trigger process.Trigger, state *esdm.Object, at time.Time) (process.Reacted, *process.Outcome, error) {
+	a.mu.Lock()
+	a.stepped++
+	hook, slow, slowFor := a.inStep, a.slow, a.slowFor
+	a.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	if slow != "" && !trigger.IsTimer() && trigger.EventType == slow {
+		time.Sleep(slowFor)
+	}
+	if err := a.Steps.next().run(); err != nil {
+		return process.NoReaction, nil, err
+	}
+	return managers.LoanWatch{}.React(trigger, state, at)
+}
+
+func (a *Acts) Newest(ctx context.Context) (*int64, error) {
+	a.Head.mu.Lock()
+	a.Head.asked++
+	answers := a.Head.answers
+	a.Head.mu.Unlock()
+	switch {
+	case answers != nil:
+		return answers()
+	case a.Log != nil:
+		return a.Log.Head(ctx)
+	}
+	return nil, esdm.FatalFailure("the test gave the log no answer")
+}
+
+func (a *Acts) Dispatch(ctx context.Context, command, id string, data *esdm.Object) error {
+	sent := Sent{ID: id, Command: command, Data: plain(data)}
+	a.mu.Lock()
+	a.sent = append(a.sent, sent)
+	hook := a.inSend
+	a.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	does := a.Sends.next()
+	if does.kind == works || does.kind == losesTheAnswer {
+		a.takesEffect(sent)
+	}
+	if err := does.run(); err != nil {
+		return err
+	}
+	switch {
+	case a.Really == nil:
+		return nil
+	// No reaction of the model emits it, and its own event does not forbid it a second time.
+	case command == "renew-loan":
+		if _, refused := circulation.RunRenewLoan(ctx, a.Really, data, id, &id); refused != nil {
+			return refused
+		}
+		return nil
+	}
+	return managers.LoanWatch{Store: a.Really}.Dispatch(ctx, command, id, data)
+}
+
+// Watched is the read store as a client of its own: what it sends is recorded, and the server can be told to fail it
+// alone.
+type Watched struct {
+	DB      *mongo.Database
+	Name    string
+	mu      sync.Mutex
+	sent    []watchedCommand
+	answers []bson.Raw
+}
+
+type watchedCommand struct {
+	name    string
+	command bson.Raw
+}
+
+// watch is a client for url that tells each command before it is sent.
+func watch(t *testing.T, rawURL, db string, tell func(command string)) *Watched {
+	t.Helper()
+	w := &Watched{Name: "w" + randomHex(8)}
+	monitor := &event.CommandMonitor{
+		Started: func(_ context.Context, started *event.CommandStartedEvent) {
+			if tell != nil {
+				tell(started.CommandName)
+			}
+			w.mu.Lock()
+			w.sent = append(w.sent, watchedCommand{started.CommandName, slices.Clone(started.Command)})
+			w.mu.Unlock()
+		},
+		Succeeded: func(_ context.Context, done *event.CommandSucceededEvent) {
+			w.mu.Lock()
+			w.answers = append(w.answers, slices.Clone(done.Reply))
+			w.mu.Unlock()
+		},
+	}
+	opts := options.Client().ApplyURI(rawURL).SetAppName(w.Name).SetMonitor(monitor).SetMaxPoolSize(esdm.MongoPool).
+		SetMaxConnIdleTime(esdm.MongoLife).SetConnectTimeout(esdm.MongoConnect).SetServerSelectionTimeout(esdm.MongoWait)
+	client, err := mongo.Connect(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Disconnect(context.Background()) })
+	w.DB = client.Database(db)
+	return w
+}
+
+// Taken are the commands of this name sent since the last call.
+func (w *Watched) Taken(command string) []bson.Raw {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var out []bson.Raw
+	for _, c := range w.sent {
+		if c.name == command {
+			out = append(out, c.command)
+		}
+	}
+	w.sent = nil
+	return out
+}
+
+// Lose makes the next times of these commands lose their connection before they are answered.
+func (w *Watched) Lose(t *testing.T, commands []string, times int) {
+	w.failPoint(t, bson.D{{Key: "times", Value: times}}, bson.D{{Key: "failCommands", Value: commands}, {Key: "closeConnection", Value: true},
+		{Key: "appName", Value: w.Name}})
+}
+
+// Refuse makes the next times of these commands fail with this error code.
+func (w *Watched) Refuse(t *testing.T, commands []string, times, code int) {
+	w.failPoint(t, bson.D{{Key: "times", Value: times}}, bson.D{{Key: "failCommands", Value: commands}, {Key: "errorCode", Value: code},
+		{Key: "appName", Value: w.Name}})
+}
+
+// Delay makes the next times of these commands run millis later than they were sent.
+func (w *Watched) Delay(t *testing.T, commands []string, times, millis int) {
+	w.failPoint(t, bson.D{{Key: "times", Value: times}}, bson.D{{Key: "failCommands", Value: commands}, {Key: "blockConnection", Value: true},
+		{Key: "blockTimeMS", Value: millis}, {Key: "appName", Value: w.Name}})
+}
+
+// Heal turns the fail point off.
+func (w *Watched) Heal(t *testing.T) {
+	w.failPoint(t, "off", bson.D{})
+}
+
+func (w *Watched) failPoint(t *testing.T, mode any, data bson.D) {
+	t.Helper()
+	oneFailPoint(t)
+	point := bson.D{{Key: "configureFailPoint", Value: "failCommand"}, {Key: "mode", Value: mode}, {Key: "data", Value: data}}
+	if err := w.DB.Client().Database("admin").RunCommand(context.Background(), point).Err(); err != nil {
+		t.Fatalf("a fail point: %v", err)
+	}
+	if mode != "off" {
+		t.Cleanup(func() {
+			off := bson.D{{Key: "configureFailPoint", Value: "failCommand"}, {Key: "mode", Value: "off"}}
+			_ = w.DB.Client().Database("admin").RunCommand(context.Background(), off).Err()
+		})
+	}
+}
+
+var failPointHeld sync.Once
+
+// oneFailPoint: the server has one fail point for all its clients, so one test process at a time uses it.
+func oneFailPoint(t *testing.T) {
+	failPointHeld.Do(func() {
+		file, err := os.Create(filepath.Join(os.TempDir(), "esdm-it-fail-point.lock"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// Stage is the engine of loan-watch on a fresh database of the test MongoDB.
+type Stage struct {
+	t *testing.T
+	// DB is the read store as another client sees it.
+	DB *mongo.Database
+	// Store is the read store as the engine uses it.
+	Store    *Watched
+	Registry *esdm.Registry
+	Acts     *Acts
+	Engine   *process.Engine
+	// Events is the event store, nil without one.
+	Events *esdm.Store
+	url    string
+	name   string
+}
+
+func NewStage(t *testing.T) *Stage {
+	return StageWith(t, NewActs(t))
+}
+
+// StageWith is a stage whose feed is at the end of the log, so a due timer may fire.
+func StageWith(t *testing.T, acts *Acts) *Stage {
+	t.Helper()
+	rawURL := os.Getenv("ESDM_IT_MONGO_URL")
+	if rawURL == "" {
+		t.Skip("ESDM_IT_MONGO_URL is not set")
+	}
+	s := &Stage{t: t, Acts: acts, url: rawURL, name: "esdm-golang-it-pl-" + randomHex(6)}
+	client, err := mongo.Connect(options.Client().ApplyURI(rawURL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.DB = client.Database(s.name)
+	t.Cleanup(func() {
+		_ = s.DB.Drop(context.Background())
+		_ = client.Disconnect(context.Background())
+	})
+	if esdb := os.Getenv("ESDM_IT_ESDB_URL"); esdb != "" {
+		if s.Events, err = esdm.NewStore(esdb, os.Getenv("ESDM_IT_ESDB_TOKEN"), "https://library.test"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	acts.Head.Is(func() (*int64, error) { return ptr(int64(1000)), nil })
+	s.Store = watch(t, rawURL, s.name, nil)
+	s.Registry = s.registry(s.Store)
+	s.Engine = s.engine(s.Registry)
+	return s
+}
+
+// FreshLog is an event store of this test alone, whose first event has the id 0; it goes with the test.
+func FreshLog(t *testing.T) *esdm.Store {
+	t.Helper()
+	name, token := "esdm-golang-it-react-pl-"+randomHex(6), randomHex(20)
+	docker := func(args ...string) string {
+		out, err := exec.Command("docker", args...).Output()
+		if err != nil {
+			t.Fatalf("docker %s: %v", args[0], err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	// In memory: the store refuses writes while the disk it stores on has less than 1 GiB free.
+	docker("run", "-d", "--rm", "--name", name, "-p", "127.0.0.1::3000", "--tmpfs", "/data:rw,mode=1777", "thenativeweb/eventsourcingdb:1.3.0", "run",
+		"--api-token="+token, "--http-enabled", "--https-enabled=false", "--data-directory", "/data")
+	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", "-v", name).Run() })
+	address := strings.Split(docker("port", name, "3000/tcp"), "\n")[0]
+	eventually(t, "the event store answers", func() bool {
+		answer, err := http.Get("http://" + address + "/api/v2/system/ping")
+		if err != nil {
+			return false
+		}
+		_ = answer.Body.Close()
+		return answer.StatusCode == http.StatusOK
+	})
+	store, err := esdm.NewStore("http://"+address, token, "https://library.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store
+}
+
+// OnFreshLog puts the stage on an event store of its own, as the worker finds it before it reads its feed.
+func (s *Stage) OnFreshLog() *Stage {
+	s.t.Helper()
+	s.Events = FreshLog(s.t)
+	s.Acts.Log = s.Events
+	ctx := context.Background()
+	if err := esdm.Ensure(ctx, s.Store.DB, s.Events, PM, "process."+NAME, esdm.End); err != nil {
+		s.t.Fatalf("the start position: %v", err)
+	}
+	if err := process.Prepare(ctx, s.Store.DB, NAME); err != nil {
+		s.t.Fatalf("the instances: %v", err)
+	}
+	s.Engine = s.engine(s.Registry)
+	return s
+}
+
+func (s *Stage) registry(store *Watched) *esdm.Registry {
+	registry := esdm.NewRegistry(store.DB, []string{PM}, []string{NAME})
+	registry.SetReached(PM, ptr(int64(1000)))
+	return registry
+}
+
+func (s *Stage) engine(registry *esdm.Registry) *process.Engine {
+	return process.NewEngine(registry, s.Events, s.Acts)
+}
+
+// Another is a second engine on the read store of the stage, as another worker has it.
+func (s *Stage) Another() *process.Engine {
+	return s.engine(s.Registry)
+}
+
+func (s *Stage) Rows() *mongo.Collection  { return s.DB.Collection("pm_loan_watch") }
+func (s *Stage) Inbox() *mongo.Collection { return s.DB.Collection("pm_loan_watch_inbox") }
+
+func (s *Stage) Put(record bson.D) {
+	s.t.Helper()
+	id := esdm.Field(record, "_id")
+	if _, err := s.Rows().ReplaceOne(context.Background(), bson.D{{Key: "_id", Value: id}}, record, options.Replace().SetUpsert(true)); err != nil {
+		s.t.Fatalf("a stored record: %v", err)
+	}
+}
+
+func (s *Stage) Read() map[string]any { return s.Record("l1") }
+
+// Record is the stored record as JSON, nil when there is none.
+func (s *Stage) Record(id string) map[string]any {
+	s.t.Helper()
+	doc := s.doc(id)
+	if doc == nil {
+		return nil
+	}
+	return plain(doc).(map[string]any)
+}
+
+func (s *Stage) doc(id string) bson.D {
+	s.t.Helper()
+	var doc bson.D
+	err := s.Rows().FindOne(context.Background(), bson.D{{Key: "_id", Value: id}}).Decode(&doc)
+	if esdm.NoDocument(err) {
+		return nil
+	}
+	if err != nil {
+		s.t.Fatalf("the read store: %v", err)
+	}
+	return doc
+}
+
+// Instance is the record of l1 as a step reads it.
+func (s *Stage) Instance() *process.Instance {
+	s.t.Helper()
+	doc := s.doc("l1")
+	if doc == nil {
+		return nil
+	}
+	instance, err := process.Stored(s.Acts, esdm.FromBSON(doc).(*esdm.Object))
+	if err != nil {
+		s.t.Fatalf("an instance: %v", err)
+	}
+	return instance
+}
+
+// Parked are the ids of the inbox, sorted.
+func (s *Stage) Parked() []string {
+	s.t.Helper()
+	var out []string
+	if err := s.Inbox().Distinct(context.Background(), "_id", bson.D{}).Decode(&out); err != nil {
+		s.t.Fatalf("the inbox: %v", err)
+	}
+	slices.Sort(out)
+	if out == nil {
+		out = []string{}
+	}
+	return out
+}
+
+func (s *Stage) Halts() []any {
+	s.t.Helper()
+	halts, err := esdm.HaltedInstances(context.Background(), s.DB, NAME, 0)
+	if err != nil {
+		s.t.Fatalf("the halts: %v", err)
+	}
+	return plain(halts).([]any)
+}
+
+// Feed is one event as the feed gives it.
+func (s *Stage) Feed(event process.FeedEvent) error {
+	return s.Engine.Handle(event)
+}
+
+// Tick is one tick and all the work it gave out.
+func (s *Stage) Tick() { s.TickOf(s.Engine) }
+
+func (s *Stage) TickOf(engine *process.Engine) {
+	s.t.Helper()
+	if err := engine.Tick(); err != nil {
+		s.t.Fatalf("a tick: %v", err)
+	}
+	eventually(s.t, "the lanes are empty", func() bool { return !engine.IsBusy() })
+}
+
+// Quiet ticks until nothing changes any more; the pauses of the rule have to be short.
+func (s *Stage) Quiet() { s.QuietOf(s.Engine) }
+
+func (s *Stage) QuietOf(engine *process.Engine) {
+	s.t.Helper()
+	before := ""
+	for {
+		s.TickOf(engine)
+		time.Sleep(3 * time.Millisecond)
+		cursor, err := s.Rows().Find(context.Background(), bson.D{}, options.Find().SetSort(bson.D{{Key: "_id", Value: 1}}))
+		var records []bson.D
+		if err == nil {
+			err = cursor.All(context.Background(), &records)
+		}
+		if err != nil {
+			s.t.Fatalf("the records: %v", err)
+		}
+		now := text([]any{len(s.Acts.IDs()), plain(records), s.Parked()})
+		if now == before {
+			return
+		}
+		before = now
+	}
+}
+
+func (s *Stage) Retry() any {
+	s.t.Helper()
+	answer, err := esdm.RetryInstance(context.Background(), s.DB, NAME, "l1")
+	if err != nil {
+		s.t.Fatalf("a repair: %v", err)
+	}
+	return plain(answer)
+}
+
+// Refuses: the read store refuses this document; everything else it takes.
+func (s *Stage) Refuses(rule bson.D) {
+	s.t.Helper()
+	ctx := context.Background()
+	names, err := s.DB.ListCollectionNames(ctx, bson.D{})
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	if !slices.Contains(names, "pm_loan_watch") {
+		if err := s.DB.CreateCollection(ctx, "pm_loan_watch"); err != nil {
+			s.t.Fatal(err)
+		}
+	}
+	if err := s.DB.RunCommand(ctx, bson.D{{Key: "collMod", Value: "pm_loan_watch"}, {Key: "validator", Value: rule}}).Err(); err != nil {
+		s.t.Fatalf("a validator: %v", err)
+	}
+}
+
+// Mortal is an engine that is gone after so many writes: the next one does not reach the store, nor does anything
+// behind it.
+type Mortal struct {
+	Engine *process.Engine
+	dead   atomic.Bool
+	died   chan struct{}
+}
+
+func (s *Stage) MortalAfter(writes uint64) *Mortal {
+	s.t.Helper()
+	m := &Mortal{died: make(chan struct{})}
+	cut, through := proxyBefore(s.t, s.url)
+	var count atomic.Uint64
+	var once sync.Once
+	store := watch(s.t, through, s.name, func(command string) {
+		if (command == "update" || command == "insert" || command == "delete") && count.Add(1) > writes {
+			cut()
+			m.dead.Store(true)
+			once.Do(func() { close(m.died) })
+		}
+	})
+	m.Engine = s.engine(s.registry(store))
+	return m
+}
+
+func (m *Mortal) Dead() bool             { return m.dead.Load() }
+func (m *Mortal) Died() <-chan struct{}  { return m.died }
+func (m *Mortal) Alive() func() bool     { return func() bool { return !m.dead.Load() } }
+func always() func() bool                { return func() bool { return true } }
+func ptr[T any](value T) *T              { return &value }
+func text(value any) string              { b, _ := json.Marshal(plain(value)); return string(b) }
+func randomHex(n int) string             { b := make([]byte, n); _, _ = rand.Read(b); return hex.EncodeToString(b) }
+func field(key string, value any) bson.E { return bson.E{Key: key, Value: value} }
+
+// proxyBefore is a line to the store at rawURL that can be cut: what goes over it then and later never arrives.
+func proxyBefore(t *testing.T, rawURL string) (cut func(), through string) {
+	t.Helper()
+	target, err := url.Parse(rawURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var lines []net.Conn
+	gone := false
+	go func() {
+		for {
+			client, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			server, err := net.Dial("tcp", target.Host)
+			mu.Lock()
+			if err != nil || gone {
+				mu.Unlock()
+				_ = client.Close()
+				if server != nil {
+					_ = server.Close()
+				}
+				continue
+			}
+			lines = append(lines, client, server)
+			mu.Unlock()
+			go func() { _, _ = io.Copy(server, client); _ = server.Close() }()
+			go func() { _, _ = io.Copy(client, server); _ = client.Close() }()
+		}
+	}()
+	cut = func() {
+		mu.Lock()
+		defer mu.Unlock()
+		gone = true
+		_ = listener.Close()
+		for _, line := range lines {
+			_ = line.Close()
+		}
+	}
+	t.Cleanup(cut)
+	proxied := *target
+	proxied.Host = listener.Addr().String()
+	if proxied.Path == "" {
+		proxied.Path = "/"
+	}
+	query := proxied.Query()
+	query.Set("directConnection", "true")
+	proxied.RawQuery = query.Encode()
+	return cut, proxied.String()
+}
+
+// Pauses records the pauses of the rule and makes each last so long.
+type Pauses struct {
+	mu    sync.Mutex
+	taken []time.Duration
+}
+
+func (p *Pauses) Taken() []time.Duration {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.taken)
+}
+
+// RecordPauses: from here on every pause is recorded and lasts 1 ms.
+func RecordPauses() *Pauses { return PausesLast(time.Millisecond) }
+
+func PausesLast(each time.Duration) *Pauses {
+	p := &Pauses{}
+	note := func(wait time.Duration) {
+		p.mu.Lock()
+		p.taken = append(p.taken, wait)
+		p.mu.Unlock()
+	}
+	esdm.Pause = func(wait time.Duration) {
+		note(wait)
+		time.Sleep(each)
+	}
+	process.Paced = func(wait time.Duration) time.Duration {
+		note(wait)
+		return each
+	}
+	return p
+}
+
+// Log is what the app logs from here on.
+type Log struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *Log) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *Log) Lines() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.Split(strings.TrimSpace(l.buf.String()), "\n")
+}
+
+func Recorded() *Log {
+	log := &Log{}
+	slog.SetDefault(slog.New(slog.NewTextHandler(log, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	return log
+}
+
+func eventually(t *testing.T, what string, holds func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for !holds() {
+		if time.Now().After(deadline) {
+			t.Fatalf("never: %s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// plain is a value as JSON reads it: objects are maps, numbers float64.
+func plain(value any) any {
+	switch value.(type) {
+	case bson.D, bson.M, bson.A:
+		value = esdm.FromBSON(value)
+	case []bson.D:
+		list := []any{}
+		for _, doc := range value.([]bson.D) {
+			list = append(list, esdm.FromBSON(doc))
+		}
+		value = list
+	}
+	data, err := json.Marshal(value)
+	if err != nil {
+		panic(err)
+	}
+	var out any
+	if err := json.Unmarshal(data, &out); err != nil {
+		panic(err)
+	}
+	return out
+}
+
+// same is the equality of two values as JSON reads them.
+func same(a, b any) bool {
+	return reflect.DeepEqual(plain(a), plain(b))
+}
+
+// base is BASE of the test catalog with these fields.
+func base(fields ...bson.E) bson.D {
+	record := bson.D{field("_id", "l1"), field("state", bson.D{field("id", "l1")}), field("position", int64(1)), field("retired", false),
+		field("retiredAt", nil), field("timers", bson.D{}), field("nextDue", nil), field("outbox", bson.A{}), field("halted", nil)}
+	return with(record, fields...)
+}
+
+// with is a document with these fields set.
+func with(doc bson.D, fields ...bson.E) bson.D {
+	out := slices.Clone(doc)
+	for _, f := range fields {
+		at := slices.IndexFunc(out, func(e bson.E) bool { return e.Key == f.Key })
+		if at < 0 {
+			out = append(out, f)
+		} else {
+			out[at] = f
+		}
+	}
+	return out
+}
+
+// without is a document without these fields.
+func without(doc bson.D, names ...string) bson.D {
+	return slices.DeleteFunc(slices.Clone(doc), func(e bson.E) bool { return slices.Contains(names, e.Key) })
+}
+
+func halt() bson.D {
+	return bson.D{field("error", "x"), field("command", nil), field("event", bson.D{field("id", "1"), field("type", "library.loan.loan-renewed")}),
+		field("attempts", int64(3)), field("since", "2026-01-01T00:00:00.000Z")}
+}
+
+func haltOn(name, id, ty string) bson.D {
+	return with(halt(), field("event", nil), field(name, bson.D{field("id", id), field("type", ty)}))
+}
+
+func chargeAs(id string) bson.D {
+	return bson.D{field("id", id), field("command", "charge-fine"), field("type", "library.fine.charge-fine"),
+		field("data", bson.D{field("id", "f1"), field("loanId", "l1"), field("readerId", "r1"), field("amount", int64(200))})}
+}
+
+func charge() bson.D { return chargeAs("loan-watch:l1:1:0") }
+
+func due() bson.D {
+	return bson.D{field("armingId", "a1"), field("due", "2020-01-01T00:00:00.000Z")}
+}
+
+func feedEvent(n int64, name string, data *esdm.Object) process.FeedEvent {
+	return process.FeedEvent{ID: strconv.FormatInt(n, 10), Position: n, Type: "library.loan." + name, Time: "2026-01-01T00:00:00.000Z", Data: data}
+}
+
+func renewed(n int64) process.FeedEvent {
+	return feedEvent(n, "loan-renewed", esdm.NewObject("id", "l1", "remindAt", "2099-01-01T00:00:00.000Z", "dueAt", "2099-02-01T00:00:00.000Z"))
+}
+
+func overdue(n int64) process.FeedEvent {
+	return feedEvent(n, "loan-overdue", esdm.NewObject("id", "l1"))
+}
+
+func held(n int64) process.FeedEvent {
+	return feedEvent(n, "hold-placed", esdm.NewObject("id", "l1", "heldFor", "r2"))
+}
+
+func returned(n int64) process.FeedEvent {
+	return feedEvent(n, "loan-returned", esdm.NewObject("id", "l1"))
+}
+
+func opened(n int64) process.FeedEvent {
+	return feedEvent(n, "loan-opened", esdm.NewObject("id", "l1", "copyId", "c1", "readerId", "r1", "remindAt", "2099-01-01T00:00:00.000Z",
+		"dueAt", "2099-02-01T00:00:00.000Z"))
+}
+
+// of is the event for another instance.
+func of(instance string, event process.FeedEvent) process.FeedEvent {
+	event.Data = esdm.Clone(event.Data).(*esdm.Object)
+	event.Data.Set("id", instance)
+	return event
+}
+
+// step is the step of an event from the record as it was read, not yet committed.
+func step(t *testing.T, acts *Acts, instance *process.Instance, event process.FeedEvent) *process.Step {
+	t.Helper()
+	next, err := process.OnEvent(acts, instance, event)
+	if err != nil || next == nil {
+		t.Fatalf("the event does not apply: %v", err)
+	}
+	return next
+}
+
+func outboxIDs(record map[string]any) []string {
+	ids := []string{}
+	outbox, _ := record["outbox"].([]any)
+	for _, command := range outbox {
+		ids = append(ids, command.(map[string]any)["id"].(string))
+	}
+	return ids
+}
+
+func has(record map[string]any, name string) bool {
+	_, ok := record[name]
+	return ok
+}

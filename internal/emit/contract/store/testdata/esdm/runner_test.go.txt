@@ -1,0 +1,291 @@
+package esdm
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+)
+
+func TestAnyThrowHaltsAtThree(t *testing.T) {
+	kitPauses(t)
+	s := newScripted(feed3(), map[int64][]does{2: {panics}})
+	run := runOf(t, s, nil)
+	run.haltedAt("2", at(1))
+	if s.runsOf(2) != 3 || s.runsOf(3) != 0 {
+		t.Fatalf("runs of 2: %d, of 3: %d", s.runsOf(2), s.runsOf(3))
+	}
+}
+
+func TestEscapedFailureClosesItsEvent(t *testing.T) {
+	kitPauses(t)
+	s := newScripted(feed3(), map[int64][]does{2: {fails}})
+	var broken atomic.Bool
+	// The failure rule itself panics the first time it writes the halt.
+	tell := func(name string, command bson.Raw) {
+		if name != "update" {
+			return
+		}
+		state, _ := command.Lookup("updates", "0", "u", "$set", "state").StringValueOK()
+		if state == "halted" && !broken.Swap(true) {
+			panic("the halt cannot be built")
+		}
+	}
+	run := runOn(t, s, nil, tell)
+	run.haltedAt("2", at(1))
+	if !broken.Load() {
+		t.Fatal("the halt was never broken")
+	}
+	if s.runsOf(2) != 3 || s.runsOf(3) != 0 {
+		t.Fatalf("runs of 2: %d, of 3: %d", s.runsOf(2), s.runsOf(3))
+	}
+	select {
+	case <-run.done:
+		t.Fatal("the subscription ended")
+	default:
+	}
+}
+
+func TestStrayInterruptIsTransient(t *testing.T) {
+	kitPauses(t)
+	s := newScripted(feed3(), map[int64][]does{2: {cancelled, cancelled, cancelled, passes}})
+	run := runOf(t, s, nil)
+	run.untilCursor(3)
+	if got := s.started(); !slices.Equal(got, []int64{1, 2, 2, 2, 2, 3}) {
+		t.Fatalf("started %v", got)
+	}
+	if status := run.until("running"); fmt.Sprint(status.At("attempts")) != "0" {
+		t.Fatalf("attempts %v", status.At("attempts"))
+	}
+}
+
+func TestOwnStopEndsTheLane(t *testing.T) {
+	s := newScripted(feed3(), map[int64][]does{2: {held, passes}})
+	run := runOf(t, s, nil)
+	kitEventually(t, "event 2 runs", func() bool { return s.runsOf(2) == 1 })
+	run.untilCursor(1)
+	// The handler of event 2 does not end on the stop; the runner gives it up at the deadline.
+	run.stop()
+	run.start(s)
+	run.untilCursor(3)
+	close(s.release)
+	if got := s.started(); !slices.Equal(got, []int64{1, 2, 2, 3}) {
+		t.Fatalf("started %v", got)
+	}
+	row := run.row()
+	if Field(row, "state") != "running" || HasField(row, "failures") {
+		t.Fatalf("the row %v", row)
+	}
+}
+
+// critical counts the critical log lines that hold a part.
+func critical(log *kitLog, part string) int {
+	n := 0
+	for _, line := range log.Lines() {
+		if strings.Contains(line, "critical=true") && strings.Contains(line, part) {
+			n++
+		}
+	}
+	return n
+}
+
+func TestHaltAndSkipLogCritical(t *testing.T) {
+	log := kitRecorded(t)
+	kitPauses(t)
+	s := newScripted(feed3(), map[int64][]does{2: {fails}})
+	run := runOf(t, s, nil)
+	run.haltedAt("2", at(1))
+	if n := critical(log, "ops retry test_1"); n != 1 || !slices.ContainsFunc(log.Lines(), func(l string) bool {
+		return strings.Contains(l, "critical=true") && strings.Contains(l, "subscription=test_1") && strings.Contains(l, "event=2")
+	}) {
+		t.Fatalf("%d critical halt lines: %v", n, log.Lines())
+	}
+	_, err := run.registry.Skip(context.Background(), kitID, "3")
+	refused, ok := err.(*Refused)
+	if !ok || refused.Code != "WRONG_EVENT" || refused.Exit() != 1 {
+		t.Fatalf("skip of 3: %v", err)
+	}
+	if _, err := run.registry.Skip(context.Background(), kitID, "2"); err != nil {
+		t.Fatal(err)
+	}
+	if n := critical(log, "test_1 skips event 2"); n != 1 {
+		t.Fatalf("%d critical skip lines: %v", n, log.Lines())
+	}
+	run.untilCursor(3)
+	if s.runsOf(2) != 3 {
+		t.Fatalf("runs of 2: %d", s.runsOf(2))
+	}
+}
+
+func twoKeys() []fake {
+	return []fake{{1, "a"}, {2, "b"}}
+}
+
+func TestStatusNamesTheOldestStuckEvent(t *testing.T) {
+	kitPauses(t)
+	s := newScripted(twoKeys(), map[int64][]does{1: {outage}, 2: {outage}})
+	run := runOf(t, s, nil)
+	shows := func(id string) bool { return eventID(run.status()) == id }
+	kitEventually(t, "both fail", func() bool { return s.runsOf(1) > 3 && s.runsOf(2) > 3 && shows("1") })
+	s.fixed(2)
+	kitEventually(t, "2 passes", func() bool { return s.ended(2) })
+	time.Sleep(100 * time.Millisecond)
+	if !shows("1") {
+		t.Fatalf("the status %v", run.status())
+	}
+	s.fixed(1)
+	run.until("running")
+	run.untilCursor(2)
+}
+
+func TestFirstOfTwoHaltsStays(t *testing.T) {
+	kitPauses(t)
+	s := newScripted(twoKeys(), map[int64][]does{1: {failsAfter(1500 * time.Millisecond)}, 2: {fails}})
+	run := runOf(t, s, bson.D{{Key: "failures", Value: bson.D{{Key: "1", Value: int64(2)}}}})
+	run.haltedAt("2", nil)
+	if s.runsOf(1) != 1 {
+		t.Fatalf("runs of 1: %d", s.runsOf(1))
+	}
+	time.Sleep(2 * time.Second)
+	run.haltedAt("2", nil)
+	if s.runsOf(1) != 1 {
+		t.Fatalf("runs of 1: %d", s.runsOf(1))
+	}
+}
+
+// states are the states that status writes set, in order.
+func states(writes []bson.Raw) []string {
+	var out []string
+	for _, write := range writes {
+		if state, ok := write.Lookup("updates", "0", "u", "$set", "state").StringValueOK(); ok {
+			out = append(out, state)
+		}
+	}
+	return out
+}
+
+func TestOneOutageWritesOneStatus(t *testing.T) {
+	kitPauses(t)
+	plan := append(slices.Repeat([]does{outage}, 10), passes)
+	s := newScripted(feed3(), map[int64][]does{2: slices.Clone(plan), 4: slices.Clone(plan)})
+	run := runOf(t, s, nil)
+	run.untilCursor(3)
+	if got := states(run.store.Taken("update")); !slices.Equal(got, []string{"retrying", "running"}) {
+		t.Fatalf("first outage: %v", got)
+	}
+	s.store(4, "a")
+	run.untilCursor(4)
+	if got := states(run.store.Taken("update")); !slices.Equal(got, []string{"retrying", "running"}) {
+		t.Fatalf("second outage: %v", got)
+	}
+}
+
+func failures(row bson.D) bson.D {
+	counts, _ := Field(row, "failures").(bson.D)
+	return counts
+}
+
+func TestFirstPassClearsAnOlderCount(t *testing.T) {
+	kitPauses(t)
+	s := newScripted(feed3(), map[int64][]does{2: {passes, fails, outage}})
+	run := runOf(t, s, bson.D{{Key: "position", Value: int64(1)}, {Key: "failures", Value: bson.D{{Key: "2", Value: int64(2)}}}})
+	run.untilCursor(3)
+	if counts := failures(run.row()); len(counts) != 0 {
+		t.Fatalf("the counts %v", counts)
+	}
+	run.stop()
+	if _, err := run.db.Collection(Subscriptions).UpdateOne(context.Background(), bson.D{{Key: "_id", Value: kitID}},
+		bson.D{{Key: "$set", Value: bson.D{{Key: "position", Value: int64(1)}}}}); err != nil {
+		t.Fatal(err)
+	}
+	run.start(s)
+	kitEventually(t, "event 2 is away", func() bool { return s.runsOf(2) > 3 })
+	row := run.row()
+	if counts := failures(row); Field(row, "state") != "retrying" || len(counts) != 1 || counts[0].Key != "2" || counts[0].Value != int64(1) {
+		t.Fatalf("the row %v", row)
+	}
+}
+
+func TestRetryClearsEveryCount(t *testing.T) {
+	kitPauses(t)
+	s := newScripted([]fake{{1, "a"}, {2, "b"}, {3, "c"}}, map[int64][]does{2: {fails, outage}, 3: {fails, outage}})
+	halt := bson.D{{Key: "state", Value: "halted"}, {Key: "event_id", Value: "1"}, {Key: "event_type", Value: "test.row.a"},
+		{Key: "error", Value: "boom"}, {Key: "attempts", Value: int64(3)},
+		{Key: "failures", Value: bson.D{{Key: "1", Value: int64(3)}, {Key: "2", Value: int64(2)}, {Key: "3", Value: int64(2)}}}}
+	run := runOf(t, s, halt)
+	time.Sleep(200 * time.Millisecond)
+	if got := s.started(); len(got) != 0 {
+		t.Fatalf("started %v", got)
+	}
+	if _, err := run.registry.Retry(context.Background(), kitID); err != nil {
+		t.Fatal(err)
+	}
+	kitEventually(t, "both are away", func() bool { return s.runsOf(2) > 3 && s.runsOf(3) > 3 })
+	row := run.row()
+	counts := failures(row)
+	if Field(row, "state") != "retrying" || len(counts) != 2 {
+		t.Fatalf("the row %v", row)
+	}
+	for _, e := range counts {
+		if n, _ := Integer(e.Value); n != 1 {
+			t.Fatalf("the counts %v", counts)
+		}
+	}
+}
+
+func TestRetryingLeftByAStoppedWorkerEnds(t *testing.T) {
+	s := newScripted(feed3(), nil)
+	left := bson.D{{Key: "position", Value: int64(3)}, {Key: "state", Value: "retrying"}, {Key: "event_id", Value: "3"},
+		{Key: "event_type", Value: "read-after"}, {Key: "error", Value: "away"}}
+	run := runOf(t, s, left)
+	run.until("running")
+	if got := s.started(); len(got) != 0 {
+		t.Fatalf("started %v", got)
+	}
+}
+
+func TestSubscriptionCountSurvivesAStatusOutage(t *testing.T) {
+	pauses := kitPauses(t)
+	s := newScripted(nil, map[int64][]does{1: {fails}})
+	run := runOf(t, s, nil)
+	time.Sleep(100 * time.Millisecond)
+	// Two losses: the driver itself repeats a write once.
+	run.store.Lose(t, []string{"update"}, 2)
+	s.store(1, "a")
+	run.haltedAt("1", nil)
+	if s.runsOf(1) != 3 {
+		t.Fatalf("runs of 1: %d", s.runsOf(1))
+	}
+	if pauses.Load() <= 2 {
+		t.Fatalf("the lost write was not repeated by the rule: %d pauses", pauses.Load())
+	}
+}
+
+func TestSavedWhileRunningAndAgainAfterAFailure(t *testing.T) {
+	s := newScripted(feed3(), nil)
+	run := runOf(t, s, nil)
+	run.untilCursor(3)
+	run.store.Lose(t, []string{"update"}, 2)
+	for position := int64(4); position <= 6; position++ {
+		s.store(position, "a")
+	}
+	run.untilCursor(6)
+	if got := s.started(); !slices.Equal(got, []int64{1, 2, 3, 4, 5, 6}) {
+		t.Fatalf("started %v", got)
+	}
+}
+
+func TestSaveNeverMovesBack(t *testing.T) {
+	run := runOf(t, newScripted(nil, nil), bson.D{{Key: "position", Value: int64(9)}})
+	if err := SaveCursor(context.Background(), run.db, kitID, 7, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := run.cursor(); got == nil || *got != 9 {
+		t.Fatalf("the cursor %v", got)
+	}
+}

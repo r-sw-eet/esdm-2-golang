@@ -1,0 +1,145 @@
+package main
+
+// The kit of the telemetry tests inside a generated app, copied there by the package contract/telemetry.
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"sort"
+	"testing"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
+
+	"__MODULE__/esdm"
+)
+
+// tmStore is the store's name in the telemetry, as the harness tells it.
+func tmStore() string {
+	return os.Getenv("TELEMETRY_STORE")
+}
+
+// tmApp is the app on the stores of the test, probed, with its indexes and its start positions.
+func tmApp(t *testing.T) *app {
+	t.Helper()
+	a, refused := stores(settingsFromEnv())
+	if refused != nil {
+		t.Fatal(refused.message)
+	}
+	t.Cleanup(a.read.Close)
+	ctx := context.Background()
+	if refused := ProbeStores(ctx, a); refused != nil {
+		t.Fatal(refused.message)
+	}
+	if err := indexes(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	if refused := prepare(ctx, a); refused != nil {
+		t.Fatal(refused.message)
+	}
+	return a
+}
+
+// tmExported is what the app exports, kept in memory.
+type tmExported struct {
+	spans  *tracetest.InMemoryExporter
+	reader *sdkmetric.ManualReader
+}
+
+func tmExport(t *testing.T) *tmExported {
+	t.Helper()
+	e := &tmExported{spans: tracetest.NewInMemoryExporter(), reader: sdkmetric.NewManualReader()}
+	telemetry := esdm.TelemetryOf(sdktrace.NewTracerProvider(sdktrace.WithSyncer(e.spans)), sdkmetric.NewMeterProvider(sdkmetric.WithReader(e.reader)))
+	t.Cleanup(telemetry.Shutdown)
+	return e
+}
+
+type tmSpan struct {
+	kind  trace.SpanKind
+	error bool
+	attrs map[string]any
+}
+
+// named are the finished spans of this name, oldest first.
+func (e *tmExported) named(name string) []tmSpan {
+	var out []tmSpan
+	for _, s := range e.spans.GetSpans() {
+		if s.Name != name {
+			continue
+		}
+		attrs := map[string]any{}
+		for _, a := range s.Attributes {
+			attrs[string(a.Key)] = a.Value.AsInterface()
+		}
+		out = append(out, tmSpan{kind: s.SpanKind, error: s.Status.Code == codes.Error, attrs: attrs})
+	}
+	return out
+}
+
+func (e *tmExported) names() []string {
+	var out []string
+	for _, s := range e.spans.GetSpans() {
+		out = append(out, s.Name)
+	}
+	return out
+}
+
+// tmPoint is one point of a metric: its labels as JSON, and the sum of a counter or the records of a histogram.
+type tmPoint struct {
+	labels string
+	n      int64
+}
+
+type tmMetric struct {
+	unit   string
+	points []tmPoint
+}
+
+func tmLabels(set attribute.Set) string {
+	labels := map[string]string{}
+	for _, kv := range set.ToSlice() {
+		labels[string(kv.Key)] = kv.Value.Emit()
+	}
+	text, _ := json.Marshal(labels)
+	return string(text)
+}
+
+// measured is every metric with its unit and its points.
+func (e *tmExported) measured(t *testing.T) map[string]tmMetric {
+	t.Helper()
+	var rm metricdata.ResourceMetrics
+	if err := e.reader.Collect(context.Background(), &rm); err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]tmMetric{}
+	for _, scope := range rm.ScopeMetrics {
+		for _, m := range scope.Metrics {
+			var points []tmPoint
+			switch data := m.Data.(type) {
+			case metricdata.Sum[int64]:
+				for _, p := range data.DataPoints {
+					points = append(points, tmPoint{tmLabels(p.Attributes), p.Value})
+				}
+			case metricdata.Histogram[float64]:
+				for _, p := range data.DataPoints {
+					points = append(points, tmPoint{tmLabels(p.Attributes), int64(p.Count)})
+				}
+			case metricdata.Histogram[int64]:
+				for _, p := range data.DataPoints {
+					points = append(points, tmPoint{tmLabels(p.Attributes), int64(p.Count)})
+				}
+			default:
+				t.Fatalf("%s: another kind of metric %T", m.Name, m.Data)
+			}
+			sort.Slice(points, func(i, j int) bool { return points[i].labels < points[j].labels })
+			out[m.Name] = tmMetric{unit: m.Unit, points: points}
+		}
+	}
+	return out
+}

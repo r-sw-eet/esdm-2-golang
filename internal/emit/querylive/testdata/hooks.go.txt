@@ -1,0 +1,23 @@
+package esdm
+
+// The test seams of the search runtime, copied into an app only for its live tests.
+
+// StoreCalls are the calls of the read store searches made so far.
+func StoreCalls() int64 { return storeCalls.Load() }
+
+// VocabularyReads are the reads of a whole vocabulary so far.
+func VocabularyReads() int64 { return vocabularyReads.Load() }
+
+// AfterScoring runs step between the scoring of a search and the read of its page.
+func AfterScoring(step func()) { afterScoring = step }
+
+// FailWords makes a write of words fail while fault answers an error.
+func FailWords(fault func() error) { vocabularyFault = fault }
+
+// Restarted forgets what this process knew of every vocabulary, as a new worker would.
+func Restarted() {
+	vocabularies.Lock()
+	defer vocabularies.Unlock()
+	vocabularies.states = map[string]*vocabularyState{}
+	vocabularies.copies = map[string]wordsCopy{}
+}

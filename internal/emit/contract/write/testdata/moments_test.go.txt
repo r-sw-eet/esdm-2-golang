@@ -1,0 +1,488 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+
+	"__MODULE__/esdm"
+)
+
+// Subscriptions over time: an event without an answer, a check at boot beside a busy worker, subscriptions far apart.
+
+func cwAppend(t *testing.T, store *esdm.Store, subject, ty string, payload *esdm.Object) {
+	t.Helper()
+	if err := store.Append(context.Background(), subject, []esdm.Written{{Type: ty, Payload: payload}}, nil, "corr", nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func cwHead(t *testing.T, store *esdm.Store) int64 {
+	t.Helper()
+	head, err := store.Head(context.Background())
+	if err != nil || head == nil {
+		t.Fatalf("head %v %v", head, err)
+	}
+	return *head
+}
+
+func cwAt(db *mongo.Database, id string) int64 {
+	at, err := esdm.LoadCursor(context.Background(), db, id)
+	if err != nil || at == nil {
+		return -1
+	}
+	return *at
+}
+
+// cwCursors gives each subscription its document, at the cursor given or (-1) at none.
+func cwCursors(t *testing.T, a *app, cursors map[string]int64) {
+	t.Helper()
+	ctx := context.Background()
+	for id, at := range cursors {
+		if err := esdm.Ensure(ctx, a.read.DB, a.store, id, "", esdm.Beginning); err != nil {
+			t.Fatal(err)
+		}
+		if at >= 0 {
+			if err := esdm.SaveCursor(ctx, a.read.DB, id, at, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+func cwRow(t *testing.T, registry *esdm.Registry, id string) esdm.SubscriptionRow {
+	t.Helper()
+	rows, err := registry.All(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows {
+		if row.ID == id {
+			return row
+		}
+	}
+	t.Fatalf("no row of %s", id)
+	return esdm.SubscriptionRow{}
+}
+
+func cwUntil(t *testing.T, registry *esdm.Registry, id, state string) esdm.SubscriptionRow {
+	t.Helper()
+	var row esdm.SubscriptionRow
+	cwEventually(t, id+" "+state, func() bool {
+		row = cwRow(t, registry, id)
+		return row.State == state
+	})
+	return row
+}
+
+func cwText(p *string) string {
+	if p == nil {
+		return "<nil>"
+	}
+	return *p
+}
+
+func cwNoPauses(t *testing.T) {
+	kept := esdm.Pause
+	esdm.Pause = func(time.Duration) {}
+	t.Cleanup(func() { esdm.Pause = kept })
+}
+
+// cwOwnKeys are three events, each with a key of its own.
+func cwOwnKeys(t *testing.T, a *app) {
+	for _, subject := range []string{"a", "b", "c"} {
+		cwAppend(t, a.store, "/cw/"+subject, "test.row.a", esdm.NewObject())
+	}
+}
+
+// cwSecond is the id of the second event in the log; the first one has 0 or 1, as the store counts.
+func cwSecond(t *testing.T, a *app) string {
+	t.Helper()
+	events, err := a.store.Events(context.Background(), "/cw/b", false)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("the event of /cw/b: %v %v", events, err)
+	}
+	return events[0].ID
+}
+
+func cwBySubject(event esdm.StoredEvent) *string { return &event.Subject }
+
+func TestEventWithoutAnAnswerShowsAsRetrying(t *testing.T) {
+	a := cwApp(t, false)
+	cwOwnKeys(t, a)
+	const id = "cw_still_1"
+	cwCursors(t, a, map[string]int64{id: -1})
+	registry := esdm.NewRegistry(a.read.DB, []string{id}, nil)
+	var mu sync.Mutex
+	runs := map[string]int{}
+	answer := make(chan struct{})
+	go esdm.RunProjection(registry, a.store, id, func(event esdm.StoredEvent) error {
+		if event.Subject == "/cw/b" {
+			<-answer
+		}
+		mu.Lock()
+		runs[event.Subject]++
+		mu.Unlock()
+		return nil
+	}, cwBySubject)
+	t.Cleanup(func() { registry.Stopping().End() })
+	cwEventually(t, "event 3 ends", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return runs["/cw/c"] == 1
+	})
+	second := cwSecond(t, a)
+	began := time.Now()
+	if row := cwRow(t, registry, id); row.State != "running" {
+		t.Errorf("before the standstill: %+v", row)
+	}
+	esdm.PassStandstillClock(esdm.StandstillAfter)
+	row := cwUntil(t, registry, id, "retrying")
+	if cwText(row.EventID) != second || cwText(row.Error) != "no progress for 30 s" || row.Attempts != 0 {
+		t.Errorf("standstill: %+v %s %s", row, cwText(row.EventID), cwText(row.Error))
+	}
+	since, err := time.Parse(time.RFC3339Nano, cwText(row.Since))
+	if err != nil || since.Sub(began).Abs() > 2*time.Second {
+		t.Errorf("since %s, began %s", cwText(row.Since), began)
+	}
+	var doc bson.M
+	if err := a.read.DB.Collection(esdm.Subscriptions).FindOne(context.Background(), bson.D{{Key: "_id", Value: id}}).Decode(&doc); err != nil {
+		t.Fatal(err)
+	}
+	if _, there := doc["failures"]; there {
+		t.Errorf("the document has failures: %v", doc)
+	}
+	rows, err := registry.All(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(esdm.Degraded(rows, since.Add(299*time.Second))); n != 0 {
+		t.Errorf("degraded after 299 s: %d", n)
+	}
+	if degraded := esdm.Degraded(rows, since.Add(301*time.Second)); len(degraded) != 1 || degraded[0].(*esdm.Object).At("id") != id {
+		t.Errorf("degraded after 301 s: %v", degraded)
+	}
+	close(answer)
+	cwUntil(t, registry, id, "running")
+	head := cwHead(t, a.store)
+	cwEventually(t, "the cursor at the head", func() bool { return cwAt(a.read.DB, id) == head })
+	mu.Lock()
+	defer mu.Unlock()
+	if fmt.Sprint(runs) != "map[/cw/a:1 /cw/b:1 /cw/c:1]" {
+		t.Errorf("runs %v", runs)
+	}
+}
+
+func TestStandstillEndsInTheRealFailure(t *testing.T) {
+	cwNoPauses(t)
+	a := cwApp(t, false)
+	cwOwnKeys(t, a)
+	for _, c := range []struct {
+		fatal          bool
+		state, err     string
+		attempts, runs int
+	}{{true, "halted", "boom", 3, 3}, {false, "retrying", "away", 0, 2}} {
+		id := fmt.Sprintf("cw_late_%t_1", c.fatal)
+		cwCursors(t, a, map[string]int64{id: -1})
+		registry := esdm.NewRegistry(a.read.DB, []string{id}, nil)
+		var tries atomic.Int64
+		fail, done := make(chan struct{}), make(chan struct{})
+		go esdm.RunProjection(registry, a.store, id, func(event esdm.StoredEvent) error {
+			if event.Subject != "/cw/b" {
+				return nil
+			}
+			tries.Add(1)
+			select {
+			case <-fail:
+			case <-done:
+				return esdm.TransientFailure("the test ends")
+			}
+			if c.fatal {
+				return esdm.FatalFailure("boom")
+			}
+			return esdm.TransientFailure("away")
+		}, cwBySubject)
+		for n := 1; n <= c.runs; n++ {
+			cwEventually(t, fmt.Sprintf("event 2 runs %d times", n), func() bool { return tries.Load() == int64(n) })
+			esdm.PassStandstillClock(esdm.StandstillAfter)
+			if n == 1 {
+				if row := cwUntil(t, registry, id, "retrying"); cwText(row.Error) != "no progress for 30 s" {
+					t.Errorf("%s: %s", id, cwText(row.Error))
+				}
+			}
+			fail <- struct{}{}
+		}
+		cwEventually(t, "the real failure shows", func() bool { return cwText(cwRow(t, registry, id).Error) == c.err })
+		row := cwUntil(t, registry, id, c.state)
+		if row.Attempts != int64(c.attempts) || cwText(row.EventID) != cwSecond(t, a) {
+			t.Errorf("%s: %+v", id, row)
+		}
+		if c.fatal && tries.Load() != 3 {
+			t.Errorf("%s: event 2 ran %d times", id, tries.Load())
+		}
+		close(done)
+		registry.Stopping().End()
+	}
+}
+
+func TestWorkerBesideABusyOneBoots(t *testing.T) {
+	a := cwApp(t, false)
+	for n := range 3 {
+		cwAppend(t, a.store, fmt.Sprintf("/cw/%d", n), "test.row.a", esdm.NewObject())
+	}
+	const id = "cw_readers_1"
+	ctx := context.Background()
+	newest := func(store *esdm.Store) (int64, *esdm.Last) {
+		at := cwHead(t, store)
+		hash, err := store.HashAt(ctx, fmt.Sprint(at))
+		if err != nil || hash == nil {
+			t.Errorf("hash of %d: %v %v", at, hash, err)
+			return at, nil
+		}
+		return at, &esdm.Last{ID: fmt.Sprint(at), Hash: *hash}
+	}
+	cwCursors(t, a, map[string]int64{id: -1})
+	third, last := newest(a.store)
+	if err := esdm.SaveCursor(ctx, a.read.DB, id, third, last, nil); err != nil {
+		t.Fatal(err)
+	}
+	other := cwApp(t, false)
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if err := other.store.Append(ctx, "/cw/1", []esdm.Written{{Type: "test.row.a", Payload: esdm.NewObject()}}, nil, "corr", nil); err != nil {
+				t.Error(err)
+				return
+			}
+			at, last := newest(other.store)
+			if err := esdm.SaveCursor(ctx, other.read.DB, id, at, last, nil); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	}()
+	defer func() { close(stop); <-stopped }()
+	cwEventually(t, "the other one writes", func() bool { return cwAt(a.read.DB, id) > third+10 })
+	before := cwAt(a.read.DB, id)
+	// Each read of the cursor is held back, so the other one moves between the two reads of a check.
+	booting := cwWatched(t, func(command string) {
+		if command == "find" {
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+	var failed []string
+	for range 300 {
+		if err := esdm.CheckStore(ctx, booting, a.store, id); err != nil {
+			failed = append(failed, err.Error())
+		}
+	}
+	after := cwAt(a.read.DB, id)
+	if len(failed) > 0 || after <= before {
+		t.Errorf("%d of 300 failed, %d then %d: %v", len(failed), before, after, failed)
+	}
+	cwEventually(t, "the other one still writes", func() bool { return cwAt(a.read.DB, id) > after })
+}
+
+// cwKind handles the events whose type begins with its own: it fails on the number broken names, and waits at gate.
+type cwKind struct {
+	ty     string
+	broken atomic.Int64
+	gateAt int64
+	gate   chan struct{}
+	mu     sync.Mutex
+	seen   []int64
+}
+
+func (k *cwKind) key(event esdm.StoredEvent) *string {
+	if !strings.HasPrefix(event.Type, k.ty) {
+		return nil
+	}
+	return new("row")
+}
+
+func (k *cwKind) handle(event esdm.StoredEvent) error {
+	n, _ := strconv.ParseInt(fmt.Sprint(event.PayloadObject().At("n")), 10, 64)
+	if k.broken.Load() == n {
+		return esdm.FatalFailure("broken")
+	}
+	if k.gate != nil && k.gateAt == n {
+		<-k.gate
+	}
+	k.mu.Lock()
+	k.seen = append(k.seen, n)
+	k.mu.Unlock()
+	return nil
+}
+
+func (k *cwKind) handled() []int64 {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return slices.Clone(k.seen)
+}
+
+func cwRange(from, to int64) []int64 {
+	var out []int64
+	for n := from; n < to; n++ {
+		out = append(out, n)
+	}
+	return out
+}
+
+var cwPair = [2]string{"rows_1", "others_1"}
+
+func TestSubscriptionFarBehindLosesNothing(t *testing.T) {
+	a := cwApp(t, false)
+	put := func(from, to int64) int64 {
+		for n := from; n < to; n++ {
+			cwAppend(t, a.store, "/cw/1", "test.row.a", esdm.NewObject("n", esdm.Number(n)))
+		}
+		return cwHead(t, a.store)
+	}
+	head := put(0, 350)
+	cwCursors(t, a, map[string]int64{cwPair[0]: head, cwPair[1]: -1})
+	registry := esdm.NewRegistry(a.read.DB, cwPair[:], nil)
+	t.Cleanup(func() { registry.Stopping().End() })
+	gate := make(chan struct{})
+	kinds := [2]*cwKind{{ty: "test.row."}, {ty: "test.row.", gateAt: 20, gate: gate}}
+	for n, kind := range kinds {
+		kind.broken.Store(-1)
+		go esdm.RunProjection(registry, a.store, cwPair[n], kind.handle, kind.key)
+	}
+	cwEventually(t, "the second one is on its way", func() bool { return len(kinds[1].handled()) == 20 })
+	head = put(350, 400)
+	cwEventually(t, "the first one has the new events", func() bool { return len(kinds[0].handled()) == 50 })
+	if n := len(kinds[1].handled()); n != 20 {
+		t.Errorf("the second one went on to %d", n)
+	}
+	close(gate)
+	cwEventually(t, "both are at the end", func() bool {
+		return cwAt(a.read.DB, cwPair[0]) == head && cwAt(a.read.DB, cwPair[1]) == head
+	})
+	for n, want := range [2][]int64{cwRange(350, 400), cwRange(0, 400)} {
+		if got := kinds[n].handled(); !slices.Equal(got, want) {
+			t.Errorf("%s handled %v", cwPair[n], got)
+		}
+	}
+}
+
+// cwStalling stands before target: once told to, it holds back the first answer that holds match, until opened.
+type cwStalling struct {
+	match  atomic.Pointer[string]
+	held   atomic.Bool
+	opened chan struct{}
+	once   sync.Once
+}
+
+func cwStallBefore(t *testing.T, target string) (*cwStalling, string) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &cwStalling{opened: make(chan struct{})}
+	t.Cleanup(func() { _ = listener.Close(); p.open() })
+	go func() {
+		for {
+			client, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			server, err := net.Dial("tcp", target)
+			if err != nil {
+				_ = client.Close()
+				continue
+			}
+			go func() { _, _ = io.Copy(server, client); _ = server.Close() }()
+			go func() {
+				defer client.Close()
+				buf := make([]byte, 64*1024)
+				for {
+					n, err := server.Read(buf)
+					if n > 0 {
+						if match := p.match.Load(); match != nil && strings.Contains(string(buf[:n]), *match) && p.held.CompareAndSwap(false, true) {
+							<-p.opened
+						}
+						if _, err := client.Write(buf[:n]); err != nil {
+							return
+						}
+					}
+					if err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	return p, listener.Addr().String()
+}
+
+func (p *cwStalling) open() { p.once.Do(func() { close(p.opened) }) }
+
+func TestRestartedSubscriptionTakesNoPageOfAnother(t *testing.T) {
+	cwNoPauses(t)
+	a := cwApp(t, false)
+	turns := func(from, to int64) int64 {
+		for n := from; n < to; n++ {
+			for _, kind := range []string{"a", "b"} {
+				cwAppend(t, a.store, "/cw/"+kind, "test.row."+kind, esdm.NewObject("n", esdm.Number(n)))
+			}
+		}
+		return cwHead(t, a.store)
+	}
+	middle := turns(0, 30)
+	var proxy *cwStalling
+	store := cwThrough(t, func(address string) string {
+		var through string
+		proxy, through = cwStallBefore(t, address)
+		return through
+	})
+	cwCursors(t, a, map[string]int64{cwPair[0]: -1, cwPair[1]: -1})
+	registry := esdm.NewRegistry(a.read.DB, cwPair[:], nil)
+	t.Cleanup(func() { registry.Stopping().End() })
+	kinds := [2]*cwKind{{ty: "test.row.a"}, {ty: "test.row.b"}}
+	kinds[0].broken.Store(10)
+	kinds[1].broken.Store(-1)
+	go esdm.RunProjection(registry, store, cwPair[0], kinds[0].handle, kinds[0].key)
+	cwEventually(t, "the first one halts", func() bool { return registry.IsHalted(cwPair[0]) })
+	go esdm.RunProjection(registry, store, cwPair[1], kinds[1].handle, kinds[1].key)
+	cwEventually(t, "the second one is at the end", func() bool { return cwAt(a.read.DB, cwPair[1]) == middle })
+	// The next answer with an event is the one to the second subscription, from the end on.
+	proxy.match.Store(new("test.row."))
+	end := turns(30, 50)
+	cwEventually(t, "a page is held back", proxy.held.Load)
+	kinds[0].broken.Store(-1)
+	if _, err := registry.Retry(context.Background(), cwPair[0]); err != nil {
+		t.Fatal(err)
+	}
+	cwEventually(t, "the first one goes on", func() bool { return !registry.IsHalted(cwPair[0]) })
+	time.Sleep(1500 * time.Millisecond)
+	if at, n := cwAt(a.read.DB, cwPair[1]), len(kinds[1].handled()); at != middle || n != 30 {
+		t.Errorf("the page was not under way: the second one at %d with %d events", at, n)
+	}
+	proxy.open()
+	cwEventually(t, "both are at the end", func() bool {
+		return cwAt(a.read.DB, cwPair[0]) == end && cwAt(a.read.DB, cwPair[1]) == end
+	})
+	for n, kind := range kinds {
+		if got := kind.handled(); !slices.Equal(got, cwRange(0, 50)) {
+			t.Errorf("%s handled %v", cwPair[n], got)
+		}
+	}
+}

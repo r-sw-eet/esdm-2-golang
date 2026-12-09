@@ -1,0 +1,516 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+
+	"__MODULE__/esdm"
+)
+
+// The kit of the in-app tests: the app on stores no other test uses, its routes without a server, the app as a process
+// (this test binary with ESDM_KIT_AS_APP), fail points of the read store and a record of the pauses and the log.
+
+func TestMain(m *testing.M) {
+	if os.Getenv("ESDM_KIT_AS_APP") != "" {
+		slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
+		os.Exit(start(append([]string{"app"}, os.Args[1:]...)))
+	}
+	os.Exit(m.Run())
+}
+
+var serial atomic.Int64
+
+func freshName(prefix string) string {
+	return fmt.Sprintf("%s%d_%d_%d", prefix, os.Getpid(), time.Now().UnixNano()%1_000_000, serial.Add(1))
+}
+
+func mongoBase() string {
+	return strings.TrimSuffix(os.Getenv("ESDM_IT_MONGO_URL"), "/")
+}
+
+// mongoClient is a client of the test read store with an app name of its own, which fail points can single out.
+func mongoClient(t *testing.T, name string) *mongo.Client {
+	t.Helper()
+	client, err := mongo.Connect(options.Client().ApplyURI(mongoBase() + "/?appName=" + name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Disconnect(context.Background()) })
+	return client
+}
+
+// freshSettings are settings on stores no other test uses; the read store's client has the database name as its app name.
+func freshSettings(t *testing.T) settings {
+	t.Helper()
+	name := freshName("t")
+	t.Cleanup(func() {
+		client := mongoClient(t, "cleanup")
+		_ = client.Database(name).Drop(context.Background())
+	})
+	return settings{eventStore: freshEventStore(t), source: "https://esdm-extensions.io/" + appName, mongoURL: mongoBase() + "/?appName=" + name, mongoDB: name}
+}
+
+// kitApp is the app in this process.
+type kitApp struct {
+	t *testing.T
+	a *app
+	s settings
+}
+
+func starting(t *testing.T) *kitApp {
+	t.Helper()
+	return onSettings(t, freshSettings(t))
+}
+
+func ready(t *testing.T) *kitApp {
+	t.Helper()
+	x := starting(t)
+	x.place()
+	return x
+}
+
+func onSettings(t *testing.T, s settings) *kitApp {
+	t.Helper()
+	a, refused := stores(s)
+	if refused != nil {
+		t.Fatal(refused.message)
+	}
+	ctx := context.Background()
+	if refused := ProbeStores(ctx, a); refused != nil {
+		t.Fatal(refused.message)
+	}
+	if err := indexes(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		a.registry.Stopping().End()
+		closeStore(a.store)
+		a.read.Close()
+	})
+	return &kitApp{t: t, a: a, s: s}
+}
+
+func closeStore(store any) {
+	if closing, ok := store.(interface{ Close() }); ok {
+		closing.Close()
+	}
+}
+
+// place is what the worker does before it reads its feeds.
+func (x *kitApp) place() {
+	x.t.Helper()
+	if refused := prepare(context.Background(), x.a); refused != nil {
+		x.t.Fatal(refused.message)
+	}
+}
+
+func (x *kitApp) db() *mongo.Database { return x.a.db() }
+
+// answer is what a route answered.
+type answer struct {
+	status int
+	header http.Header
+	body   []byte
+}
+
+func (r answer) json() map[string]any {
+	var out map[string]any
+	_ = json.Unmarshal(r.body, &out)
+	return out
+}
+
+// errorCode is details.errorCode of an error envelope.
+func (r answer) errorCode() string {
+	details, _ := r.json()["details"].(map[string]any)
+	code, _ := details["errorCode"].(string)
+	return code
+}
+
+func (r answer) String() string {
+	return fmt.Sprintf("%d %s", r.status, r.body)
+}
+
+func serveOnce(handler http.Handler, request *http.Request) answer {
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+	return answer{status: recorder.Code, header: recorder.Header(), body: recorder.Body.Bytes()}
+}
+
+func (x *kitApp) send(request *http.Request) answer {
+	return serveOnce(router(x.a), request)
+}
+
+func (x *kitApp) post(path string, body any) answer {
+	text, err := json.Marshal(body)
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(text))
+	request.Header.Set("Content-Type", "application/json")
+	return x.send(request)
+}
+
+func (x *kitApp) get(path string) answer {
+	return x.send(httptest.NewRequest(http.MethodGet, path, nil))
+}
+
+// events are every stored event, oldest first.
+func (x *kitApp) events() []esdm.StoredEvent {
+	x.t.Helper()
+	events, err := x.a.store.Recent(context.Background(), 100_000)
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	slices.Reverse(events)
+	return events
+}
+
+// put stores one event as a fact, without a command.
+func (x *kitApp) put(subject, ty string, payload any) {
+	x.t.Helper()
+	if err := x.a.store.Append(context.Background(), subject, []esdm.Written{{Type: ty, Payload: esdm.WithDefaults(ty, value(x.t, payload))}}, nil, "corr", nil); err != nil {
+		x.t.Fatal(err)
+	}
+}
+
+// value is a value as the runtime holds it, from what encoding/json writes.
+func value(t *testing.T, plain any) any {
+	t.Helper()
+	text, err := json.Marshal(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := esdm.ParseJSON(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return parsed
+}
+
+func (x *kitApp) head() *int64 {
+	x.t.Helper()
+	head, err := x.a.store.Head(context.Background())
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	return head
+}
+
+func (x *kitApp) subscription(id string) bson.D {
+	x.t.Helper()
+	var doc bson.D
+	if err := x.db().Collection(esdm.Subscriptions).FindOne(context.Background(), bson.D{{Key: "_id", Value: id}}).Decode(&doc); err != nil {
+		x.t.Fatalf("subscription %s: %v", id, err)
+	}
+	return doc
+}
+
+func (x *kitApp) cursor(id string) *int64 {
+	x.t.Helper()
+	position, err := esdm.LoadCursor(context.Background(), x.db(), id)
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	return position
+}
+
+func (x *kitApp) status(id string) esdm.SubscriptionRow {
+	x.t.Helper()
+	rows, err := x.a.registry.All(context.Background())
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	for _, row := range rows {
+		if row.ID == id {
+			return row
+		}
+	}
+	x.t.Fatalf("no status of %s", id)
+	return esdm.SubscriptionRow{}
+}
+
+func at(position int64) *int64 { return &position }
+
+func samePlace(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func shown(p *int64) string {
+	if p == nil {
+		return "none"
+	}
+	return fmt.Sprint(*p)
+}
+
+// eventually waits until the condition holds, at most within.
+func eventually(t *testing.T, what string, holds func() bool, within ...time.Duration) {
+	t.Helper()
+	limit := 30 * time.Second
+	if len(within) > 0 {
+		limit = within[0]
+	}
+	end := time.Now().Add(limit)
+	for !holds() {
+		if time.Now().After(end) {
+			t.Fatalf("not within %s: %s", limit, what)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// appEnv is the environment of the app as a process on the stores of the settings.
+func appEnv(s settings, extra ...string) []string {
+	env := []string{"ESDM_KIT_AS_APP=1", "EVENT_SOURCE=" + s.source, "MONGO_URL=" + s.mongoURL, "MONGO_DB=" + s.mongoDB}
+	env = append(env, storeEnv(s.eventStore)...)
+	var kept []string
+	for _, variable := range os.Environ() {
+		name, _, _ := strings.Cut(variable, "=")
+		if !strings.HasPrefix(name, "ESDM_KIT") && !strings.HasPrefix(name, "GOCOVER") {
+			kept = append(kept, variable)
+		}
+	}
+	return append(append(kept, env...), extra...)
+}
+
+// process is the app as a process of its own with these arguments and variables.
+func appProcess(s settings, args []string, extra ...string) *exec.Cmd {
+	command := exec.Command(os.Getenv("ESDM_KIT_BINARY"), args...)
+	command.Env = appEnv(s, extra...)
+	return command
+}
+
+// ran is a run of the app as a process to its end: its exit code, its output and its log.
+type ran struct {
+	code     int
+	out, log string
+}
+
+func (r ran) json() map[string]any {
+	var out map[string]any
+	_ = json.Unmarshal([]byte(r.out), &out)
+	return out
+}
+
+func runProcess(t *testing.T, s settings, args []string, extra ...string) ran {
+	t.Helper()
+	command := appProcess(s, args, extra...)
+	var out, log bytes.Buffer
+	command.Stdout, command.Stderr = &out, &log
+	err := command.Run()
+	code := 0
+	if exit, ok := err.(*exec.ExitError); ok {
+		code = exit.ExitCode()
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	return ran{code: code, out: out.String(), log: log.String()}
+}
+
+// ops is the repair CLI on the stores of the app.
+func (x *kitApp) ops(args ...string) ran {
+	x.t.Helper()
+	return runProcess(x.t, x.s, append([]string{"ops"}, args...))
+}
+
+// failPoints is one fail point of the read store at a time: the server has one for all its clients.
+var failPoints sync.Mutex
+
+// failPoint sets the fail point failCommand of the test read store; the test's end turns it off.
+func failPoint(t *testing.T, mode any, data bson.D) {
+	t.Helper()
+	failPoints.Lock()
+	admin := mongoClient(t, "failpoints").Database("admin")
+	command := bson.D{{Key: "configureFailPoint", Value: "failCommand"}, {Key: "mode", Value: mode}, {Key: "data", Value: data}}
+	if err := admin.RunCommand(context.Background(), command).Err(); err != nil {
+		failPoints.Unlock()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		off := bson.D{{Key: "configureFailPoint", Value: "failCommand"}, {Key: "mode", Value: "off"}}
+		_ = admin.RunCommand(context.Background(), off).Err()
+		failPoints.Unlock()
+	})
+}
+
+// refuse makes the next times of these commands of a client fail with this error code.
+func refuse(t *testing.T, client string, commands []string, times, code int) {
+	t.Helper()
+	failPoint(t, bson.D{{Key: "times", Value: times}}, bson.D{{Key: "failCommands", Value: commands}, {Key: "errorCode", Value: code}, {Key: "appName", Value: client}})
+}
+
+// lose makes the next times of these commands of a client lose their connection.
+func lose(t *testing.T, client string, commands []string, times int) {
+	t.Helper()
+	failPoint(t, bson.D{{Key: "times", Value: times}}, bson.D{{Key: "failCommands", Value: commands}, {Key: "closeConnection", Value: true}, {Key: "appName", Value: client}})
+}
+
+// pauses are the pauses of the failure rule, taken at once.
+type pauses struct {
+	mu    sync.Mutex
+	taken []time.Duration
+}
+
+func (p *pauses) all() []time.Duration {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.taken)
+}
+
+func recordPauses(t *testing.T) *pauses {
+	return pausesOf(t, 0)
+}
+
+// pausesOf records the pauses, each of which lasts so long.
+func pausesOf(t *testing.T, each time.Duration) *pauses {
+	recorded := &pauses{}
+	before := esdm.Pause
+	esdm.Pause = func(wait time.Duration) {
+		recorded.mu.Lock()
+		recorded.taken = append(recorded.taken, wait)
+		recorded.mu.Unlock()
+		time.Sleep(each)
+	}
+	t.Cleanup(func() { esdm.Pause = before })
+	return recorded
+}
+
+// logged is the log of the app while a test runs.
+type logged struct {
+	mu   sync.Mutex
+	text bytes.Buffer
+}
+
+func (l *logged) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.text.Write(p)
+}
+
+func (l *logged) lines() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.Split(l.text.String(), "\n")
+}
+
+func recordLog(t *testing.T) *logged {
+	log := &logged{}
+	before := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.MultiWriter(log, os.Stderr), nil)))
+	t.Cleanup(func() { slog.SetDefault(before) })
+	return log
+}
+
+// heartbeat is a heartbeat file of one test, written so many seconds ago.
+func heartbeat(t *testing.T, age time.Duration) string {
+	file := t.TempDir() + "/beat"
+	writeBeat(t, file, age)
+	return file
+}
+
+func writeBeat(t *testing.T, file string, age time.Duration) {
+	if err := os.WriteFile(file, []byte(time.Now().Add(-age).UTC().Format(time.RFC3339Nano)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// freePort is a local port nothing listens on now.
+func freePort(t *testing.T) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	_, port, _ := net.SplitHostPort(listener.Addr().String())
+	return port
+}
+
+// largeEvents are events of one type, each with a text of so many characters on a subject of its own.
+type largeEvents struct {
+	ty    string
+	sizes []int
+}
+
+// started is the app as a process of its own that runs until the test ends; its log is kept.
+type runningApp struct {
+	command *exec.Cmd
+	log     *logged
+	done    chan struct{}
+}
+
+func startProcess(t *testing.T, s settings, args []string, extra ...string) *runningApp {
+	t.Helper()
+	command := appProcess(s, args, append([]string{"OPS_HEARTBEAT=" + t.TempDir() + "/beat"}, extra...)...)
+	p := &runningApp{command: command, log: &logged{}, done: make(chan struct{})}
+	command.Stderr, command.Stdout = p.log, p.log
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_ = command.Wait()
+		close(p.done)
+	}()
+	t.Cleanup(func() {
+		_ = command.Process.Kill()
+		<-p.done
+	})
+	return p
+}
+
+func (p *runningApp) ended() bool {
+	select {
+	case <-p.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// waitEnd is the exit code once the process ended within the time.
+func (p *runningApp) waitEnd(t *testing.T, within time.Duration) int {
+	t.Helper()
+	select {
+	case <-p.done:
+		return p.command.ProcessState.ExitCode()
+	case <-time.After(within):
+		t.Fatalf("no end within %s: %s", within, strings.Join(p.log.lines(), "\n"))
+		return 0
+	}
+}
+
+func (p *runningApp) text() string { return strings.Join(p.log.lines(), "\n") }
+
+func (x *kitApp) beatAt() *time.Time {
+	var beat bson.D
+	if x.db().Collection(esdm.Heartbeats).FindOne(context.Background(), bson.D{{Key: "_id", Value: "worker"}}).Decode(&beat) != nil {
+		return nil
+	}
+	at, ok := esdm.Field(beat, "at").(bson.DateTime)
+	if !ok {
+		return nil
+	}
+	when := at.Time()
+	return &when
+}

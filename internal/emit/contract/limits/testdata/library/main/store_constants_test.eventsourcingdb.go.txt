@@ -1,0 +1,11 @@
+package main
+
+import (
+	"testing"
+
+	"__MODULE__/esdm"
+)
+
+func limStoreConstants(t *testing.T) {
+	limSame(t, "STALL_MS", limMs(esdm.Stall), int64(10_000))
+}

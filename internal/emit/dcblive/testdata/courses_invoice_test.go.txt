@@ -1,0 +1,82 @@
+package dcb_test
+
+// A live test of the variant of examples/courses with a boundary that allows one invoice for each student.
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"testing"
+
+	"__MODULE__/enrolment"
+	"__MODULE__/esdm"
+	"__MODULE__/policies"
+)
+
+type logged struct {
+	sync.Mutex
+	bytes.Buffer
+}
+
+func (l *logged) Write(p []byte) (int, error) {
+	l.Lock()
+	defer l.Unlock()
+	return l.Buffer.Write(p)
+}
+
+func (l *logged) warnings(about string) int {
+	l.Lock()
+	defer l.Unlock()
+	n := 0
+	for _, line := range strings.Split(l.String(), "\n") {
+		if strings.Contains(line, "level=WARN") && strings.Contains(line, about) {
+			n++
+		}
+	}
+	return n
+}
+
+func TestRepeatedCreateIsRecognisedFirst(t *testing.T) {
+	store := liveStore(t)
+	log := &logged{}
+	before := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(log, nil)))
+	t.Cleanup(func() { slog.SetDefault(before) })
+	student := "s" + nonce
+	id := send(t, store, enrolment.AcceptOpenCourse, `{"title":"Yoga","seats":3}`).id(t)
+	booked := func() esdm.StoredEvent {
+		booking := send(t, store, enrolment.AcceptBookSeat, fmt.Sprintf(`{"course":%q,"student":%q,"price":10}`, id, student)).id(t)
+		return stored(t, store, "/enrolment/"+booking)[0]
+	}
+	first := booked()
+	for range 2 {
+		if err := policies.OnBillAndTell(context.Background(), store, first); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := log.warnings("raise-invoice"); n != 0 {
+		t.Errorf("%d warnings after the repeat", n)
+	}
+	if got := send(t, store, enrolment.AcceptReleaseSeat, fmt.Sprintf(`{"course":%q,"student":%q}`, id, student)).told(); got != "200" {
+		t.Fatal(got)
+	}
+	if err := policies.OnBillAndTell(context.Background(), store, booked()); err != nil {
+		t.Fatal(err)
+	}
+	events, err := store.Recent(context.Background(), 500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := map[string]int{}
+	for _, e := range events {
+		if e.PayloadObject().At("student") == student {
+			count[e.Type]++
+		}
+	}
+	if log.warnings("raise-invoice") != 1 || count["courses.invoice.invoice-raised"] != 1 || count["courses.notice.notice-written"] != 2 {
+		t.Errorf("%d warnings, events %v", log.warnings("raise-invoice"), count)
+	}
+}

@@ -1,0 +1,305 @@
+package esdm_test
+
+// The shared vectors of the pure functions, run on the app's own runtime; copied in by internal/emit/contract/vectors.
+
+import (
+	"errors"
+	"net/http/httptest"
+	"testing"
+
+	pure "APP/esdm"
+	"APP/process"
+	vectors "APP/vectorkit"
+)
+
+func pure1(t *testing.T, name string, input, expect []string, answer func(*pure.Object) any) {
+	t.Helper()
+	suite := vectors.Load(t, name, input, expect)
+	vectors.Check(t, name, suite.Cases, func(c vectors.Case) any { return vectors.Value(answer(c.Input)) })
+}
+
+// blueprint-test: V.safe-id
+func TestVSafeID(t *testing.T) {
+	suite := vectors.Load(t, "safe-id", []string{"id"}, []string{"error"})
+	vectors.Check(t, "safe-id", suite.Cases, func(c vectors.Case) any {
+		if _, err := pure.AssertSafeId(c.Input.At("id")); err != nil {
+			return pure.NewObject("error", err.Code())
+		}
+		return vectors.Value(true)
+	})
+}
+
+// blueprint-test: V.minted-id-v5
+func TestVMintedIDV5(t *testing.T) {
+	pure1(t, "minted-id-v5", []string{"causation"}, nil, func(i *pure.Object) any {
+		causation := vectors.Text(t, i, "causation")
+		return pure.MintedId(&causation)
+	})
+}
+
+// blueprint-test: V.causation-id
+func TestVCausationID(t *testing.T) {
+	pure1(t, "causation-id", []string{"reactor", "eventId", "index"}, nil, func(i *pure.Object) any {
+		return pure.CausationId(vectors.Text(t, i, "reactor"), vectors.Text(t, i, "eventId"), int(vectors.Int(t, i, "index")))
+	})
+}
+
+// blueprint-test: V.outbox-id
+func TestVOutboxID(t *testing.T) {
+	pure1(t, "outbox-id", []string{"manager", "instance", "trigger", "index"}, nil, func(i *pure.Object) any {
+		return pure.OutboxId(vectors.Text(t, i, "manager"), vectors.Text(t, i, "instance"), vectors.Text(t, i, "trigger"), int(vectors.Int(t, i, "index")))
+	})
+}
+
+// blueprint-test: V.arming-id
+func TestVArmingID(t *testing.T) {
+	pure1(t, "arming-id", []string{"manager", "instance", "timer", "trigger"}, nil, func(i *pure.Object) any {
+		return pure.ArmingID(vectors.Text(t, i, "manager"), vectors.Text(t, i, "instance"), vectors.Text(t, i, "timer"), vectors.Text(t, i, "trigger"))
+	})
+}
+
+// blueprint-test: V.delay
+func TestVDelay(t *testing.T) {
+	pure1(t, "delay", []string{"n"}, nil, func(i *pure.Object) any {
+		return pure.Number(pure.Delay(int(vectors.Int(t, i, "n"))).Milliseconds())
+	})
+}
+
+// blueprint-test: V.timer-due
+func TestVTimerDue(t *testing.T) {
+	pure1(t, "timer-due", []string{"from", "value", "unit"}, nil, func(i *pure.Object) any {
+		from := process.At("vector", i.At("from"))
+		if !from.Armed {
+			t.Fatalf("no time: %s", pure.Text(i))
+		}
+		return pure.ISO(process.After("vector", from.Due, vectors.Int(t, i, "value"), vectors.Text(t, i, "unit")).Due)
+	})
+}
+
+
+// blueprint-test: V.window
+func TestVWindow(t *testing.T) {
+	pure1(t, "window", []string{"start", "steps"}, nil, func(i *pure.Object) any {
+		var start *int64
+		if i.At("start") != nil {
+			n := vectors.Int(t, i, "start")
+			start = &n
+		}
+		window := pure.NewWindow(start, nil)
+		steps, _ := i.At("steps").([]any)
+		saved := make([]any, 0, len(steps))
+		for _, item := range steps {
+			step := item.(*pure.Object)
+			if step.Has("admit") {
+				window.Admit(vectors.Int(t, step, "admit"), "", 0)
+			} else {
+				window.Done(vectors.Int(t, step, "done"))
+			}
+			if at := window.Savable(); at != nil {
+				saved = append(saved, pure.Number(*at))
+			} else {
+				saved = append(saved, nil)
+			}
+		}
+		return saved
+	})
+}
+
+// blueprint-test: V.words
+func TestVWords(t *testing.T) {
+	pure1(t, "words", []string{"text"}, nil, func(i *pure.Object) any {
+		words := pure.Words(vectors.Text(t, i, "text"))
+		list := make([]any, len(words))
+		for n, word := range words {
+			list[n] = word
+		}
+		return list
+	})
+}
+
+// blueprint-test: V.sort-copy
+func TestVSortCopy(t *testing.T) {
+	pure1(t, "sort-copy", []string{"text"}, nil, func(i *pure.Object) any {
+		return pure.SortCopy(vectors.Text(t, i, "text"))
+	})
+}
+
+// blueprint-test: V.stem
+func TestVStem(t *testing.T) {
+	pure1(t, "stem", []string{"word"}, nil, func(i *pure.Object) any {
+		return pure.Stem(vectors.Text(t, i, "word"))
+	})
+}
+
+// blueprint-test: V.osa-distance
+func TestVOSADistance(t *testing.T) {
+	pure1(t, "osa-distance", []string{"a", "b", "max"}, nil, func(i *pure.Object) any {
+		limit := int(vectors.Int(t, i, "max"))
+		distance := pure.OSADistance(vectors.Text(t, i, "a"), vectors.Text(t, i, "b"), limit)
+		if distance > limit {
+			return nil
+		}
+		return pure.Number(distance)
+	})
+}
+
+// blueprint-test: V.distance-m
+func TestVDistanceM(t *testing.T) {
+	pure1(t, "distance-m", []string{"lat1", "lng1", "lat2", "lng2"}, []string{"tolerance"}, func(i *pure.Object) any {
+		f := func(name string) float64 { return vectors.Float(t, i, name) }
+		return pure.Number(pure.DistanceM(f("lat1"), f("lng1"), f("lat2"), f("lng2")))
+	})
+}
+
+// blueprint-test: V.parse-params
+func TestVParseParams(t *testing.T) {
+	suite := vectors.Load(t, "parse-params", []string{"query", "parameters", "raw"}, []string{"error", "errorCode", "query", "parameter"})
+	vectors.Check(t, "parse-params", suite.Cases, func(c vectors.Case) any {
+		params, refused := pure.ParseParams(vectors.Text(t, c.Input, "query"), c.Input.At("parameters"), vectors.Text(t, c.Input, "raw"))
+		if refused == nil {
+			return vectors.Value(params)
+		}
+		_, body := refused.ToHttp()
+		details := body.At("details").(*pure.Object)
+		return pure.NewObject("error", body.At("error"), "errorCode", details.At("errorCode"), "query", details.At("query"), "parameter", details.At("parameter"))
+	})
+}
+
+// blueprint-test: V.signature
+func TestVSignature(t *testing.T) {
+	pure1(t, "signature", []string{"kind", "secret", "body", "header"}, nil, func(i *pure.Object) any {
+		t.Setenv("VECTOR_SECRET", vectors.Text(t, i, "secret"))
+		var header *string
+		if sent, ok := i.At("header").(string); ok {
+			header = &sent
+		}
+		return pure.SignatureOK(vectors.Text(t, i, "kind"), "VECTOR_SECRET", header, []byte(vectors.Text(t, i, "body")))
+	})
+}
+
+// blueprint-test: V.check-payload
+func TestVCheckPayload(t *testing.T) {
+	suite := vectors.Load(t, "check-payload", []string{"payload"}, []string{"error", "path"})
+	schema := suite.Data.At("schema")
+	vectors.Check(t, "check-payload", suite.Cases, func(c vectors.Case) any {
+		issues := pure.Shape(c.Input.At("payload"), schema)
+		if len(issues) == 0 {
+			return vectors.Value("accepted")
+		}
+		return pure.NewObject("error", "SCHEMA_MISMATCH", "path", issues[0].Path)
+	})
+}
+
+func command(field any) *pure.Object {
+	return pure.NewObject("type", "object", "properties", pure.NewObject("field", field))
+}
+
+// blueprint-test: V.open-value
+func TestVOpenValue(t *testing.T) {
+	suite := vectors.Load(t, "open-value", []string{"value"}, []string{"error"})
+	for _, schema := range []struct {
+		name   string
+		field  *pure.Object
+		object bool
+	}{{"an object", pure.NewObject("type", "object"), true}, {"no type", pure.NewObject(), false}} {
+		var wanted []vectors.Case
+		for _, c := range suite.Cases {
+			if _, isObject := c.Input.At("value").(*pure.Object); isObject || !schema.object {
+				wanted = append(wanted, c)
+			}
+		}
+		vectors.Check(t, "open-value of "+schema.name, wanted, func(c vectors.Case) any {
+			var data any = pure.NewObject("field", pure.Clone(c.Input.At("value")))
+			found := pure.JudgeCommand(&data, command(schema.field), "")
+			switch {
+			case len(found) == 0 && pure.Same(data.(*pure.Object).At("field"), c.Input.At("value")):
+				return vectors.Value("kept")
+			case len(found) == 0:
+				return vectors.Value("changed")
+			case len(found) == 1 && pure.Same(found[0].Path, []any{"data", "field"}):
+				return pure.NewObject("error", "INVALID_INPUT")
+			}
+			return pure.NewObject("error", pure.Told(found))
+		})
+	}
+}
+
+// blueprint-test: V.door-value
+func TestVDoorValue(t *testing.T) {
+	suite := vectors.Load(t, "door-value", []string{"schema", "value"}, []string{"error", "path"})
+	vectors.Check(t, "door-value", suite.Cases, func(c vectors.Case) any {
+		var data any = pure.NewObject("field", pure.Clone(c.Input.At("value")))
+		found := pure.JudgeCommand(&data, command(c.Input.At("schema")), "")
+		if len(found) == 0 {
+			return vectors.Value(data.(*pure.Object).At("field"))
+		}
+		return pure.NewObject("error", "INVALID_INPUT", "path", found[0].Path[2:])
+	})
+}
+
+func refusal(t *testing.T, i *pure.Object) *pure.APIError {
+	text := func(name string) string {
+		value, _ := i.At(name).(string)
+		return value
+	}
+	command := text("command")
+	switch code := i.At("errorCode"); code {
+	case "ILLEGAL_TRANSITION":
+		if state, ok := i.At("state").(string); ok {
+			return pure.IllegalTransition(command, &state)
+		}
+		return pure.IllegalTransition(command, nil)
+	case "GUARD_VIOLATION":
+		return pure.GuardViolation(command, text("guard"))
+	case "INVARIANT_VIOLATION":
+		return pure.InvariantViolation(command, text("boundary"), text("invariant"))
+	case "SUBJECT_NOT_PRISTINE":
+		return pure.SubjectNotPristine(text("subject"))
+	case "CONCURRENCY_CONFLICT":
+		return pure.ConcurrencyConflict(command)
+	case "CONCURRENT_WRITE":
+		return pure.ConcurrentWrite(command, text("boundary"), pure.BoundaryAttempts)
+	case "INVALID_ID":
+		if i.At("limit") != nil {
+			return pure.LongID()
+		}
+		return pure.InvalidId()
+	case "BODY_TOO_LARGE":
+		if i.At("limit") != nil {
+			return pure.BodyTooLarge()
+		}
+		return pure.EventTooLarge("bad request")
+	case "NOT_FOUND":
+		return pure.NotFound("There is nothing at this path", "errorCode", "NOT_FOUND")
+	case "UNAUTHORIZED":
+		return pure.Unauthorized()
+	case nil:
+		failure := pure.Internal(text("message"))
+		if cause := text("cause"); cause != "" {
+			failure = failure.CausedBy(errors.New(cause))
+		}
+		return failure
+	default:
+		t.Fatalf("no builder for %v", code)
+		return nil
+	}
+}
+
+// blueprint-test: V.error-envelope
+func TestVErrorEnvelope(t *testing.T) {
+	input := []string{"errorCode", "command", "state", "guard", "boundary", "invariant", "subject", "message", "cause", "limit"}
+	suite := vectors.Load(t, "error-envelope", input, nil)
+	vectors.Check(t, "error-envelope", suite.Cases, func(c vectors.Case) any {
+		status, body := refusal(t, c.Input).ToHttp()
+		return vectors.Value(pure.NewObject("status", pure.Number(status), "body", body))
+	})
+	vectors.Check(t, "error-envelope", suite.Cases, func(c vectors.Case) any {
+		recorder := httptest.NewRecorder()
+		refusal(t, c.Input).WriteHTTP(recorder)
+		body, err := pure.ParseJSON(recorder.Body.Bytes())
+		if err != nil {
+			t.Fatalf("%s: %v", c.ID, err)
+		}
+		return vectors.Value(pure.NewObject("status", pure.Number(recorder.Code), "body", body))
+	})
+}

@@ -1,0 +1,252 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+
+	"__MODULE__/esdm"
+	"__MODULE__/managers"
+	"__MODULE__/policies"
+	"__MODULE__/process"
+)
+
+// What only EventSourcingDB does: its streams, its limit of the size of an event and its schemas.
+
+// broken ends the connection of an answer without a proper end.
+func broken(w http.ResponseWriter) {
+	connection, _, err := http.NewResponseController(w).Hijack()
+	if err == nil {
+		connection.Close()
+	}
+}
+
+func TestBrokenStreamHandsOverWhatCameBefore(t *testing.T) {
+	recordPauses(t)
+	for _, c := range []struct {
+		then     func(w http.ResponseWriter)
+		state    string
+		attempts int64
+	}{
+		{broken, "retrying", 0},
+		{func(w http.ResponseWriter) { http.Error(w, "unauthorized", http.StatusUnauthorized) }, "halted", 3},
+	} {
+		var calls atomic.Int64
+		store := standIn(t, func(w http.ResponseWriter, _ *http.Request) {
+			if calls.Add(1) > 1 {
+				c.then(w)
+				return
+			}
+			_, _ = io.WriteString(w, feedLine(1, "test.row.a", "/row/1", map[string]any{})+feedLine(2, "test.row.a", "/row/1", map[string]any{}))
+			http.NewResponseController(w).Flush()
+			broken(w)
+		})
+		name := freshName("r")
+		db := mongoClient(t, name).Database(name)
+		n := &notes{store: store}
+		f := follow(t, db, "rows_1", n, nil)
+		status := f.until(c.state, at(2))
+		if status.Attempts != c.attempts || !slices.Equal(n.handled(), []int64{1, 2}) {
+			t.Fatalf("%s: attempts %d, handled %v", c.state, status.Attempts, n.handled())
+		}
+		f.registry.Stopping().End()
+	}
+}
+
+func TestStreamThatOpensAndFailsGoesOnCounting(t *testing.T) {
+	taken := pausesOf(t, 50*time.Millisecond)
+	store := standIn(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		http.NewResponseController(w).Flush()
+		time.Sleep(20 * time.Millisecond)
+	})
+	name := freshName("r")
+	db := mongoClient(t, name).Database(name)
+	f := follow(t, db, "rows_1", &notes{store: store}, nil)
+	states := watchedStates(t, f)
+	since := map[string]bool{}
+	for len(taken.all()) < 8 {
+		if status := f.status(); status.State == "retrying" && status.Since != nil {
+			since[*status.Since] = true
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	var millis []int64
+	for _, pause := range taken.all()[:8] {
+		millis = append(millis, pause.Milliseconds())
+	}
+	if want := []int64{500, 1000, 2000, 4000, 8000, 16000, 30000, 30000}; !slices.Equal(millis, want) {
+		t.Fatalf("pauses %v", millis)
+	}
+	if len(since) != 1 {
+		t.Fatalf("since %v", since)
+	}
+	shown := states()
+	for len(shown) > 0 && shown[0][0] == "running" {
+		shown = shown[1:]
+	}
+	if !slices.Equal(shown, [][2]string{{"retrying", "0"}}) {
+		t.Fatalf("states %v", shown)
+	}
+}
+
+func TestTooLargeEventOfAReactionCounts(t *testing.T) {
+	recordPauses(t)
+	x := ready(t)
+	for n := 1; n <= 3; n++ {
+		x.put("/row/1", "test.row.a", map[string]any{"n": n})
+	}
+	var ids []string
+	for _, e := range x.events() {
+		ids = append(ids, e.ID)
+	}
+	var mu sync.Mutex
+	var handled []string
+	const id = "policy_stock_first_copy_1"
+	row := "row"
+	x.runProjection(x.a.store, id, func(event esdm.StoredEvent) error {
+		if event.ID == ids[1] && event.Subject == "/row/1" {
+			large := []esdm.Written{{Type: "test.row.b", Payload: esdm.NewObject("text", strings.Repeat("x", 100_000))}}
+			if err := x.a.store.Append(context.Background(), "/big/1", large, nil, "corr", nil); err != nil {
+				return esdm.StoreAPIError(err)
+			}
+		}
+		mu.Lock()
+		handled = append(handled, event.ID)
+		mu.Unlock()
+		return nil
+	}, func(event esdm.StoredEvent) *string {
+		if event.Subject == "/row/1" {
+			return &row
+		}
+		return nil
+	})
+	eventually(t, "the subscription halts", func() bool { return x.status(id).State == "halted" })
+	halted := x.status(id)
+	if halted.Attempts != 3 || eventID(halted) != ids[1] || halted.Error == nil || !strings.Contains(*halted.Error, "event is too large") {
+		t.Fatalf("halt %v", halted.Entry())
+	}
+	if skipped := x.ops("skip", id, ids[1]); skipped.code != 0 {
+		t.Fatalf("skip: %d %s", skipped.code, skipped.out)
+	}
+	eventually(t, "the subscription runs", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return x.status(id).State == "running" && len(handled) == 2
+	})
+	if !slices.Equal(handled, []string{ids[0], ids[2]}) {
+		t.Fatalf("handled %v", handled)
+	}
+}
+
+// breakSchemaOf makes the store refuse every event of the type from now on.
+func breakSchemaOf(t *testing.T, x *kitApp, ty string) {
+	t.Helper()
+	schema := map[string]any{"type": "object", "properties": map[string]any{"payload": map[string]any{"type": "object",
+		"properties": map[string]any{"grade": map[string]any{"type": "string"}}, "required": []any{"grade"}}}, "required": []any{"payload"}}
+	body, _ := json.Marshal(map[string]any{"type": ty, "schema": schema})
+	request, _ := http.NewRequest(http.MethodPost, x.s.eventStore.url+"/api/v2/data/register-event-schema", bytes.NewReader(body))
+	request.Header.Set("Authorization", "Bearer "+x.s.eventStore.token)
+	request.Header.Set("Content-Type", "application/json")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	text, _ := io.ReadAll(response.Body)
+	if response.StatusCode != http.StatusOK || !strings.Contains(string(text), `"type":"end"`) {
+		t.Fatalf("register a schema: %d %s", response.StatusCode, text)
+	}
+}
+
+// appends are the subjects of every append from now on.
+func appends(t *testing.T) func(prefix string) int {
+	var mu sync.Mutex
+	var subjects []string
+	esdm.SetAppendBegins(func(subject string) {
+		mu.Lock()
+		subjects = append(subjects, subject)
+		mu.Unlock()
+	})
+	t.Cleanup(func() { esdm.SetAppendBegins(nil) })
+	return func(prefix string) int {
+		mu.Lock()
+		defer mu.Unlock()
+		n := 0
+		for _, subject := range subjects {
+			if strings.HasPrefix(subject, prefix) {
+				n++
+			}
+		}
+		return n
+	}
+}
+
+func TestSchemaConflictOfAReactionCounts(t *testing.T) {
+	recordPauses(t)
+	x := ready(t)
+	for _, ty := range []string{"library.fine.fine-charged", "library.copy.copy-added"} {
+		breakSchemaOf(t, x, ty)
+	}
+	count := appends(t)
+	const past = "2020-01-01T00:00:00.000Z"
+	opened := x.post("/circulation/open-loan", map[string]any{"copyId": "c1", "readerId": "r1", "email": "a@b.example", "title": "T", "remindAt": past, "dueAt": past})
+	if opened.status != 200 {
+		t.Fatalf("open-loan: %s", opened)
+	}
+	registry := newRegistry(x.db())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		process.Run(registry, x.a.store, managers.LoanWatch{Store: x.a.store})
+	}()
+	t.Cleanup(func() { registry.Stopping().End(); <-done })
+	instances := x.db().Collection("pm_loan_watch")
+	var halted bson.D
+	eventually(t, "the instance halts", func() bool {
+		var record bson.D
+		if instances.FindOne(context.Background(), bson.D{}).Decode(&record) != nil {
+			return false
+		}
+		halted, _ = esdm.Field(record, "halted").(bson.D)
+		return halted != nil
+	}, 60*time.Second)
+	attempts, _ := esdm.Integer(esdm.Field(halted, "attempts"))
+	if fines := count("/fine/"); fines != 3 || attempts != 3 || !strings.Contains(fmt.Sprint(esdm.Field(halted, "error")), "schema") {
+		t.Fatalf("%d sends, halt %v", fines, halted)
+	}
+	const id = "policy_stock_first_copy_1"
+	x.runProjection(x.a.store, id, func(event esdm.StoredEvent) error {
+		return policies.OnStockFirstCopy(context.Background(), x.a.store, event)
+	}, policies.KeyStockFirstCopy)
+	x.cataloged("t1")
+	eventually(t, "the policy halts", func() bool { return x.status(id).State == "halted" })
+	policy := x.status(id)
+	if copies := count("/copy/"); copies != 3 || policy.Attempts != 3 || policy.Error == nil || !strings.Contains(*policy.Error, "schema") {
+		t.Fatalf("%d sends, halt %v", copies, policy.Entry())
+	}
+}
+
+func TestSchemaConflictIsNotALostRace(t *testing.T) {
+	x := ready(t)
+	breakSchemaOf(t, x, "library.fine.fine-charged")
+	count := appends(t)
+	answer := x.post("/fines/charge-fine", map[string]any{"id": "f1", "loanId": "l1", "readerId": "r1", "amount": 200})
+	if answer.status != 500 || answer.json()["error"] != "INTERNAL_SERVER_ERROR" {
+		t.Fatalf("answer %s", answer)
+	}
+	if n := count("/"); n != 1 {
+		t.Fatalf("%d appends", n)
+	}
+}

@@ -1,0 +1,91 @@
+package dcb_test
+
+// The kit of the live tests of the boundaries inside a generated app, copied there by dcblive.
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"__MODULE__/esdm"
+)
+
+type accept = func(context.Context, *esdm.Store, any, string, *string) (any, *esdm.APIError)
+
+type answer struct {
+	status int
+	body   *esdm.Object
+}
+
+// told is the answer in short: the status, then the code and the invariant or message of a refusal.
+func (a answer) told() string {
+	if a.status == 200 {
+		return "200"
+	}
+	details, _ := a.body.At("details").(*esdm.Object)
+	code, _ := details.At("errorCode").(string)
+	if invariant, ok := details.At("invariant").(string); ok {
+		return fmt.Sprintf("%d %s %s", a.status, code, invariant)
+	}
+	return fmt.Sprintf("%d %s", a.status, code)
+}
+
+func (a answer) id(t *testing.T) string {
+	t.Helper()
+	id, ok := a.body.At("id").(string)
+	if a.status != 200 || !ok {
+		t.Fatalf("no id: %d %s", a.status, esdm.Text(a.body))
+	}
+	return id
+}
+
+func send(t *testing.T, store *esdm.Store, run accept, body string) answer {
+	t.Helper()
+	data, err := esdm.ParseJSON([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, refused := run(context.Background(), store, data, "corr-test", nil)
+	if refused != nil {
+		status, envelope := refused.ToHttp()
+		return answer{status, envelope}
+	}
+	object, _ := out.(*esdm.Object)
+	return answer{200, object}
+}
+
+// fact stores an event as a rival writer would, beside the app's commands.
+func fact(t *testing.T, store *esdm.Store, subject, ty string, data *esdm.Object, conditions ...esdm.Precondition) error {
+	t.Helper()
+	return store.Append(context.Background(), subject, []esdm.Written{{Type: ty, Payload: data}}, conditions, "corr-rival", nil)
+}
+
+func stored(t *testing.T, store *esdm.Store, subject string) []esdm.StoredEvent {
+	t.Helper()
+	events, err := store.Events(context.Background(), subject, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return events
+}
+
+func head(t *testing.T, store *esdm.Store) int64 {
+	t.Helper()
+	h, err := store.Head(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h == nil {
+		return 0
+	}
+	return *h
+}
+
+// nonce keeps the keys of one run apart from those of every other run on the same store.
+var nonce = fmt.Sprint(time.Now().UnixNano())
+
+func quoted(text string) string { return esdm.Text(text) }
+
+func joined(parts ...string) string { return strings.Join(parts, ",") }

@@ -1,0 +1,100 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"runtime"
+	"sync"
+	"testing"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+
+	"__MODULE__/esdm"
+)
+
+func TestMoreWorkThanConnectionsEnds(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(2))
+	s := settingsFromEnv()
+	opts := esdm.ReadStoreOptions(s.mongoURL).SetMaxPoolSize(1)
+	client, err := mongo.Connect(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Disconnect(context.Background()) })
+	read := &esdm.ReadStore{DB: client.Database(s.mongoDB), Hosts: opts.Hosts}
+	a := &app{store: cwSmall(t), read: read, registry: newRegistry(read.DB)}
+	ctx := context.Background()
+	if refused := ProbeStores(ctx, a); refused != nil {
+		t.Fatal(refused.message)
+	}
+	if err := indexes(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	tasks, refused := worker(ctx, a)
+	if refused != nil {
+		t.Fatal(refused.message)
+	}
+	for _, task := range tasks {
+		go task()
+	}
+	t.Cleanup(func() { a.registry.Stopping().End() })
+	server := httptest.NewServer(router(a))
+	defer server.Close()
+	dates := `"dueAt":"2099-01-01T00:00:00.000Z","remindAt":"2098-01-01T00:00:00.000Z"`
+	from := time.Now()
+	post := func(command, body string) string {
+		response, err := http.Post(server.URL+"/circulation/"+command, "application/json", bytes.NewBufferString(body))
+		if err != nil {
+			t.Error(err)
+			return ""
+		}
+		defer response.Body.Close()
+		text, _ := io.ReadAll(response.Body)
+		parsed, _ := esdm.ParseJSON(text)
+		answer, _ := parsed.(*esdm.Object)
+		if response.StatusCode != http.StatusOK || answer == nil {
+			t.Errorf("%s: %d %s", command, response.StatusCode, text)
+			return ""
+		}
+		return fmt.Sprint(answer.At("id"))
+	}
+	ids := make([]string, 32)
+	var wait sync.WaitGroup
+	for n := range ids {
+		wait.Go(func() {
+			ids[n] = post("open-loan", fmt.Sprintf(`{"copyId":"c%d","readerId":"r%d","email":"a@b.example","title":"T",%s}`, n, n, dates))
+		})
+	}
+	wait.Wait()
+	for _, id := range ids {
+		wait.Go(func() { post("renew-loan", fmt.Sprintf(`{"id":%q,%s}`, id, dates)) })
+	}
+	wait.Wait()
+	watched := a.read.DB.Collection("pm_loan_watch")
+	cwEventually(t, "32 instances", func() bool {
+		n, err := watched.CountDocuments(ctx, bson.D{})
+		return err == nil && n == 32
+	})
+	if took := time.Since(from); took > 60*time.Second {
+		t.Errorf("took %s", took)
+	}
+	counted, err := watched.CountDocuments(ctx, bson.D{{Key: "$or", Value: bson.A{
+		bson.D{{Key: "failures", Value: bson.D{{Key: "$gt", Value: 0}}}}, bson.D{{Key: "stepFailures", Value: bson.D{{Key: "$gt", Value: 0}}}}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	halted, err := a.read.DB.Collection(esdm.Subscriptions).CountDocuments(ctx, bson.D{{Key: "$or", Value: bson.A{
+		bson.D{{Key: "failures.0", Value: bson.D{{Key: "$exists", Value: true}}}}, bson.D{{Key: "state", Value: "halted"}}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counted != 0 || halted != 0 {
+		t.Errorf("%d instances and %d subscriptions with a count", counted, halted)
+	}
+}

@@ -1,0 +1,232 @@
+package esdm
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+)
+
+// The process instances in the read store (1001 section 4, M11): what the registry, /health and the repair CLI read
+// and lift. The engine of the process managers lives in the package process.
+
+// Instances is the instance collection of a process manager.
+func Instances(name string) string {
+	return "pm_" + Snake(name)
+}
+
+// InstanceInbox is the inbox of a process manager: events of halted instances,
+// `{_id: "<instance>:<event id>", instance, position, event}`.
+func InstanceInbox(name string) string {
+	return Instances(name) + "_inbox"
+}
+
+// InstanceHalted is `halted` of a halted instance: the record, or an older true or error text.
+func InstanceHalted() bson.D {
+	return bson.D{{Key: "$nin", Value: bson.A{nil, false}}}
+}
+
+// IsInstanceHalted tells a stored record that is halted.
+func IsInstanceHalted(doc bson.D) bool {
+	value := Field(doc, "halted")
+	return value != nil && value != false
+}
+
+// haltOf is a halt as M11 reads it: an older record halted on the command at the head of its outbox.
+func haltOf(doc bson.D) *Object {
+	if !IsInstanceHalted(doc) {
+		return nil
+	}
+	message := "unknown"
+	switch halted := Field(doc, "halted").(type) {
+	case bson.D:
+		record, _ := FromBSON(halted).(*Object)
+		return record
+	case string:
+		message = halted
+	}
+	var command any
+	if outbox, ok := Field(doc, "outbox").(bson.A); ok && len(outbox) > 0 {
+		if head, ok := outbox[0].(bson.D); ok {
+			id, _ := Field(head, "id").(string)
+			name, _ := Field(head, "command").(string)
+			command = NewObject("id", id, "type", name)
+		}
+	}
+	return NewObject("error", message, "command", command, "event", nil, "attempts", Number(DeterministicAttempts), "since", Now())
+}
+
+// HaltedInstances is M11 `halted_instances`: the /health entries of the halted instances of a manager in id order, at
+// most limit of them (0: all).
+func HaltedInstances(ctx context.Context, db *mongo.Database, name string, limit int) ([]any, error) {
+	ctx, cancel := Answered(ctx)
+	defer cancel()
+	find := options.Find().SetProjection(bson.D{{Key: "_id", Value: 1}, {Key: "halted", Value: 1}, {Key: "outbox", Value: bson.D{{Key: "$slice", Value: 1}}}}).
+		SetSort(bson.D{{Key: "_id", Value: 1}}).SetLimit(int64(limit))
+	cursor, err := db.Collection(Instances(name)).Find(ctx, bson.D{{Key: "halted", Value: InstanceHalted()}}, find)
+	if err != nil {
+		return nil, err
+	}
+	var found []bson.D
+	if err := cursor.All(ctx, &found); err != nil {
+		return nil, err
+	}
+	out := []any{}
+	for _, doc := range found {
+		halt := haltOf(doc)
+		key, ok := Field(doc, "_id").(string)
+		if halt == nil || !ok {
+			continue
+		}
+		entry := NewObject("id", ProcessID(name), "instance", key, "command", halt.At("command"), "error", halt.At("error"),
+			"attempts", halt.At("attempts"), "since", halt.At("since"))
+		if halt.At("command") == nil && halt.At("event") != nil {
+			entry.Set("event", halt.At("event"))
+		}
+		out = append(out, entry)
+	}
+	return out, nil
+}
+
+// haltedInstances are the halted instances of every process manager of the registry.
+func (r *Registry) haltedInstances(ctx context.Context, limit int) ([]any, error) {
+	out := []any{}
+	for _, name := range r.processes {
+		found, err := HaltedInstances(ctx, r.db, name, limit)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, found...)
+	}
+	return out, nil
+}
+
+func instanceNotHalted(name, key string) *Refused {
+	return &Refused{Code: "NOT_HALTED", Message: fmt.Sprintf("instance %s of %s is not halted", key, ProcessID(name))}
+}
+
+func haltedInstance(ctx context.Context, db *mongo.Database, name, key string) (bson.D, *Object, error) {
+	var doc bson.D
+	err := db.Collection(Instances(name)).FindOne(ctx, bson.D{{Key: "_id", Value: key}}).Decode(&doc)
+	if NoDocument(err) {
+		return nil, nil, &Refused{Code: "UNKNOWN_INSTANCE", Message: fmt.Sprintf("%s has no instance %s", ProcessID(name), key)}
+	}
+	if err != nil {
+		return nil, nil, RefusedOf(err)
+	}
+	halt := haltOf(doc)
+	if halt == nil {
+		return nil, nil, instanceNotHalted(name, key)
+	}
+	return doc, halt, nil
+}
+
+// lift lifts the halt with fresh counts, and changes nothing else but set, unset and pull.
+func lift(ctx context.Context, db *mongo.Database, name, key, done string, halt *Object, set, unset bson.D, pull string) (*Object, error) {
+	lifted := append(bson.D{{Key: "halted", Value: nil}}, set...)
+	gone := append(bson.D{{Key: "failures", Value: ""}, {Key: "stepFailures", Value: ""}, {Key: "failingStep", Value: ""}}, unset...)
+	update := bson.D{{Key: "$set", Value: lifted}, {Key: "$unset", Value: gone}}
+	if pull != "" {
+		update = append(update, bson.E{Key: "$pull", Value: bson.D{{Key: "outbox", Value: bson.D{{Key: "id", Value: pull}}}}})
+	}
+	result, err := db.Collection(Instances(name)).UpdateOne(ctx, bson.D{{Key: "_id", Value: key}, {Key: "halted", Value: InstanceHalted()}}, update)
+	if err != nil {
+		return nil, RefusedOf(err)
+	}
+	if result.MatchedCount != 1 {
+		return nil, instanceNotHalted(name, key)
+	}
+	waiting, err := db.Collection(InstanceInbox(name)).CountDocuments(ctx, bson.D{{Key: "instance", Value: key}})
+	if err != nil {
+		return nil, RefusedOf(err)
+	}
+	return NewObject(done, ProcessID(name), "instance", key, "command", halt.At("command"), "event", halt.At("event"),
+		"inbox", Number(waiting)), nil
+}
+
+// RetryInstance is M11 `retry_instance`: the command or the event is tried again with fresh attempts, then the inbox
+// drains.
+func RetryInstance(ctx context.Context, db *mongo.Database, name, key string) (*Object, error) {
+	ctx, cancel := Answered(ctx)
+	defer cancel()
+	_, halt, err := haltedInstance(ctx, db, name, key)
+	if err != nil {
+		return nil, err
+	}
+	return lift(ctx, db, name, key, "retried", halt, nil, nil, "")
+}
+
+func idOf(value any) string {
+	object, _ := value.(*Object)
+	id, _ := object.At("id").(string)
+	return id
+}
+
+// SkipInstance is M11 `skip_instance`: drops the halted command, or passes over the halted event or timer, then the
+// inbox drains.
+func SkipInstance(ctx context.Context, db *mongo.Database, name, key, id string) (*Object, error) {
+	ctx, cancel := Answered(ctx)
+	defer cancel()
+	doc, halt, err := haltedInstance(ctx, db, name, key)
+	if err != nil {
+		return nil, err
+	}
+	var skipped *Object
+	command, event := halt.At("command"), halt.At("event")
+	switch {
+	case command != nil && idOf(command) == id:
+		if skipped, err = lift(ctx, db, name, key, "skipped", halt, nil, nil, id); err != nil {
+			return nil, err
+		}
+	case event != nil && idOf(event) == id:
+		if _, err := db.Collection(InstanceInbox(name)).DeleteOne(ctx, bson.D{{Key: "_id", Value: key + ":" + id}}); err != nil {
+			return nil, RefusedOf(err)
+		}
+		// A halted firing is passed over by dropping that arming; left armed it would fire and halt again.
+		var set, unset bson.D
+		named, _ := event.(*Object)
+		ty, _ := named.At("type").(string)
+		if timer, ok := strings.CutPrefix(ty, "timer:"); ok {
+			timers, _ := Field(doc, "timers").(bson.D)
+			if armed, _ := Field(timers, timer).(bson.D); armed != nil && Field(armed, "armingId") == id {
+				var next any
+				for _, t := range timers {
+					entry, _ := t.Value.(bson.D)
+					due, isText := Field(entry, "due").(string)
+					if t.Key == timer || !isText {
+						continue
+					}
+					if text, _ := next.(string); next == nil || due < text {
+						next = due
+					}
+				}
+				set = bson.D{{Key: "nextDue", Value: next}}
+				unset = bson.D{{Key: "timers." + timer, Value: ""}}
+			}
+		}
+		if skipped, err = lift(ctx, db, name, key, "skipped", halt, set, unset, ""); err != nil {
+			return nil, err
+		}
+	default:
+		on := idOf(command)
+		if command == nil {
+			on = idOf(event)
+		}
+		if on == "" {
+			on = "nothing"
+		}
+		return nil, &Refused{Code: "WRONG_EVENT", Message: fmt.Sprintf("instance %s of %s is halted on %s, not on %s", key, ProcessID(name), on, id)}
+	}
+	slog.Error(fmt.Sprintf("instance %s skips %s by `ops skip-instance`", key, id), "critical", true, "process", ProcessID(name), "instance", key)
+	return skipped, nil
+}
+
+// HaltRecord is the halt an instance stores: why, on which command or event, after how many attempts and since when.
+func HaltRecord(message string, command, event any, attempts int) bson.D {
+	return Doc(NewObject("error", message, "command", command, "event", event, "attempts", Number(attempts), "since", ISO(time.Now())))
+}

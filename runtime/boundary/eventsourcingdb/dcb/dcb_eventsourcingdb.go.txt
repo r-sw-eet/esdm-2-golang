@@ -1,0 +1,76 @@
+package dcb
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"__MODULE__/esdm"
+)
+
+// read is the stored events the selector finds, and the condition that none of them was appended after the read
+// position, taken before the read (section 5).
+func read(ctx context.Context, store *esdm.Store, selector []Clause) ([]Event, esdm.Precondition, error) {
+	condition := eventQL(selector)
+	reading("head")
+	head, err := store.Head(ctx)
+	if err != nil {
+		return nil, esdm.Precondition{}, err
+	}
+	position := int64(-1)
+	if head != nil {
+		position = *head
+	}
+	reading("query")
+	found, err := store.Query(ctx, condition)
+	if err != nil {
+		return nil, esdm.Precondition{}, err
+	}
+	return stored(found), unchangedAfter(position, condition), nil
+}
+
+// eventQL is the selector as an EventQL condition; a value only ever enters through quote.
+func eventQL(selector []Clause) string {
+	clauses := make([]string, len(selector))
+	for i, c := range selector {
+		clauses[i] = fmt.Sprintf("(e.type == %s AND %s)", quote(c.Type), condition(c.Filter))
+	}
+	return strings.Join(clauses, " OR ")
+}
+
+func condition(f Filter) string {
+	joined := func(parts []Filter, word string) string {
+		out := make([]string, len(parts))
+		for i, part := range parts {
+			out[i] = condition(part)
+		}
+		return "(" + strings.Join(out, " "+word+" ") + ")"
+	}
+	switch {
+	case f.All != nil:
+		return joined(f.All, "AND")
+	case f.Any != nil:
+		return joined(f.Any, "OR")
+	}
+	return fmt.Sprintf("e.data.payload.%s == %s", f.Field, quote(f.Value))
+}
+
+// quote is an EventQL literal. In double quotes the store reads these four escapes and no other; every other character
+// stands for itself, a tab as well. The other kinds of values look like their JSON.
+func quote(value any) string {
+	if text, ok := value.(string); ok {
+		return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`, "\r", `\r`).Replace(text) + `"`
+	}
+	text, err := json.Marshal(value)
+	if err != nil {
+		return "null"
+	}
+	return string(text)
+}
+
+// unchangedAfter is the condition that no event of the instances was appended after the read position. The cast
+// stands without parentheses: in parentheses the store reads every event.
+func unchangedAfter(position int64, condition string) esdm.Precondition {
+	return esdm.IsEventQlQueryTrue(fmt.Sprintf("FROM e IN events WHERE e.id AS INT > %d AND (%s) PROJECT INTO COUNT() == 0", position, condition))
+}

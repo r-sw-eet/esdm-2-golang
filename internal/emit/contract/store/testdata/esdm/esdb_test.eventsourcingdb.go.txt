@@ -1,0 +1,370 @@
+package esdm
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+)
+
+func TestProbeKnowsTheStoreByItsTokenAnswer(t *testing.T) {
+	kitShortStall(t, 500*time.Millisecond)
+	s := newStandIn(t, false, inTurn(kitReply{status: 200, body: "ok", bare: true}, replyOf(200, `{"type":"something.else"}`),
+		kitReply{status: 200, body: verifiedLine(), bare: true}, replyOf(401, "unauthorized"), kitReply{status: 200, ends: endOpen}))
+	store := storeAt(t, s.url)
+	var seen []string
+	for range 5 {
+		began := time.Now()
+		failure := store.Probe(context.Background())
+		kind := "ok"
+		if failure != nil {
+			kind = told(failure)
+		}
+		seen = append(seen, kind)
+		if took := time.Since(began); len(seen) == 5 && (took < stall || took > stall+3*time.Second) {
+			t.Fatalf("the silent answer ended after %v", took)
+		}
+	}
+	if want := []string{"misconfigured", "misconfigured", "ok", "misconfigured", "transient"}; !slices.Equal(seen, want) {
+		t.Fatalf("%v, want %v", seen, want)
+	}
+	for _, a := range s.all() {
+		if a.method != http.MethodPost || a.path != "/api/v2/system/verify-token" {
+			t.Fatalf("a call of %s %s", a.method, a.path)
+		}
+	}
+}
+
+// writeKind is what the write path makes of the store's answer to one append.
+func writeKind(store *Store) string {
+	err := store.Append(context.Background(), "/row/1", []Written{{Type: "test.row.a", Payload: NewObject()}}, nil, "corr", nil)
+	var lost *PreconditionFailed
+	switch {
+	case err == nil:
+		return "ok"
+	case errors.As(err, &lost):
+		return "conflict"
+	}
+	return told(Classify(refused(err, func() *APIError { return ConcurrencyConflict("probe") })))
+}
+
+func TestAnswersAreClassifiedByStatusAndBody(t *testing.T) {
+	cases := []struct {
+		reply kitReply
+		want  string
+	}{
+		{replyOf(200, refusedLine("precondition-violated")), "conflict"},
+		{replyOf(200, refusedLine("event-schema-violated")), "counted"},
+		{replyOf(200, refusedLine("capacity-exceeded")), "misconfigured"},
+		{replyOf(200, eventLine(1)), "transient"},
+		{replyOf(401, "unauthorized"), "misconfigured"},
+		{replyOf(429, "slow down"), "transient"},
+		{replyOf(503, "away"), "transient"},
+		{kitReply{status: 503, body: "away", bare: true}, "transient"},
+		{replyOf(400, "bad request"), "counted"},
+	}
+	replies := make([]kitReply, len(cases))
+	for i, c := range cases {
+		replies[i] = c.reply
+	}
+	s := newStandIn(t, false, inTurn(replies...))
+	store := storeAt(t, s.url)
+	for _, c := range cases {
+		if got := writeKind(store); got != c.want {
+			t.Errorf("%d %q: %s, want %s", c.reply.status, c.reply.body, got, c.want)
+		}
+	}
+	// The conflict is a lost race, which is transient.
+	if got := told(Classify(ConcurrencyConflict("probe"))); got != "transient" {
+		t.Fatalf("a lost race is %s", got)
+	}
+	if n := len(s.all()); n != len(cases) {
+		t.Fatalf("%d writes for %d answers", n, len(cases))
+	}
+}
+
+func TestProbePassesOnTheRealStore(t *testing.T) {
+	store := liveStore(t)
+	if failure := store.Probe(context.Background()); failure != nil {
+		t.Fatalf("the right token: %v", failure)
+	}
+	other := storeAt(t, os.Getenv("ESDM_IT_ESDB_URL"))
+	other.token = "not-the-token"
+	if failure := other.Probe(context.Background()); failure == nil || !failure.Misconfigured {
+		t.Fatalf("the wrong token: %v", failure)
+	}
+}
+
+type kitEvent struct{}
+
+func (kitEvent) Wire() Written { return Written{Type: "test.row.a", Payload: NewObject()} }
+
+func TestOtherStoreErrorsStayErrors(t *testing.T) {
+	s := newStandIn(t, false, inTurn(replyOf(400, "invalid event type"), replyOf(500, "broken"), kitReply{noReply: true}))
+	store := storeAt(t, s.url)
+	for _, want := range []string{"500 INTERNAL_SERVER_ERROR", "503 STORE_UNAVAILABLE", "503 STORE_UNAVAILABLE"} {
+		refused := Mutate[kitEvent](context.Background(), store, "/row/x1", "pay", "corr", nil, nil, func([]kitEvent) ([]kitEvent, error) {
+			return []kitEvent{{}}, nil
+		})
+		if refused == nil {
+			t.Fatal("the mutate passed")
+		}
+		status, body := refused.ToHttp()
+		if got := fmt.Sprint(status, " ", body.At("details").(*Object).At("errorCode")); got != want {
+			t.Fatalf("%s, want %s", got, want)
+		}
+	}
+}
+
+func TestAnswerWithoutItsEndIsCutOff(t *testing.T) {
+	rowLine := func(id int64) string {
+		return itemLine("row", map[string]any{"value": map[string]any{"id": fmt.Sprint(id), "type": "test.row.a", "data": map[string]any{"payload": map[string]any{}}}})
+	}
+	for _, c := range []struct {
+		last  string
+		whole bool
+	}{{"", false}, {`{"type":"ev`, false}, {endLine(), true}} {
+		events, rows := eventLine(1)+eventLine(2)+c.last, rowLine(1)+rowLine(2)+c.last
+		s := newStandIn(t, false, func(a kitAsked) kitReply {
+			if strings.HasSuffix(a.path, "/run-eventql-query") {
+				return replyOf(200, rows)
+			}
+			return replyOf(200, events)
+		})
+		store := storeAt(t, s.url)
+		kind := func(err error) string {
+			if err == nil {
+				return "ok"
+			}
+			return told(Classify(err))
+		}
+		appended := writeKind(store)
+		loaded, err := Load[struct{}](context.Background(), store, "/row/a", nil)
+		load := kind(err)
+		found, err := store.Query(context.Background(), "true")
+		query := kind(err)
+		want := "transient"
+		if c.whole {
+			want = "ok"
+		}
+		if appended != want || load != want || query != want {
+			t.Fatalf("%q: append %s, load %s, query %s; want %s", c.last, appended, load, query, want)
+		}
+		if !c.whole && (loaded.Token != "" || len(loaded.Causations) != 0 || len(found) != 0) {
+			t.Fatalf("%q: a cut-off answer gave %+v and %d rows", c.last, loaded, len(found))
+		}
+		if c.whole && (loaded.Token != "2" || len(found) != 2) {
+			t.Fatalf("the whole answer gave %+v and %d rows", loaded, len(found))
+		}
+	}
+}
+
+func TestWriteEndsInTimeWithHeartbeats(t *testing.T) {
+	s := newStandIn(t, false, func(kitAsked) kitReply { return kitReply{status: 200, ends: endBeating} })
+	began := time.Now()
+	kind := writeKind(storeAt(t, s.url))
+	if took := time.Since(began); kind != "transient" || took < Stall || took > Stall+3*time.Second {
+		t.Fatalf("%s after %v", kind, took)
+	}
+}
+
+// dropper is a proxy in front of the real store that counts the writes and, when told, breaks a connection on which a
+// write went out before the answer begins.
+type dropper struct {
+	writes      atomic.Int64
+	drops       atomic.Int64
+	connections atomic.Int64
+}
+
+func (d *dropper) before(t *testing.T, raw string) string {
+	t.Helper()
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	target := parsed.Host
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			d.connections.Add(1)
+			go d.pipe(conn, target)
+		}
+	}()
+	parsed.Host = listener.Addr().String()
+	return parsed.String()
+}
+
+func (d *dropper) pipe(conn net.Conn, host string) {
+	defer conn.Close()
+	upstream, err := net.Dial("tcp", host)
+	if err != nil {
+		return
+	}
+	defer upstream.Close()
+	var mu sync.Mutex
+	asked := false
+	go func() {
+		buf := make([]byte, 64*1024)
+		for {
+			n, err := conn.Read(buf)
+			if n > 0 {
+				count := strings.Count(string(buf[:n]), "POST /api/v2/data/write-events")
+				d.writes.Add(int64(count))
+				mu.Lock()
+				asked = asked || count > 0
+				mu.Unlock()
+				if _, err := upstream.Write(buf[:n]); err != nil {
+					return
+				}
+			}
+			if err != nil {
+				_ = upstream.(*net.TCPConn).CloseWrite()
+				return
+			}
+		}
+	}()
+	buf := make([]byte, 64*1024)
+	for {
+		n, err := upstream.Read(buf)
+		if n > 0 {
+			mu.Lock()
+			wrote := asked
+			asked = false
+			mu.Unlock()
+			if wrote && d.drops.Load() > 0 && d.drops.Add(-1) >= 0 {
+				return
+			}
+			if _, err := conn.Write(buf[:n]); err != nil {
+				return
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func TestDroppedWriteIsSentOnce(t *testing.T) {
+	live := liveStore(t)
+	var d dropper
+	store := storeAt(t, d.before(t, os.Getenv("ESDM_IT_ESDB_URL")))
+	store.token = live.token
+	tag := strconv.FormatInt(time.Now().UnixNano(), 36)
+	onNew, onUsed := 0, 0
+	for n := range 6 {
+		for range 3 {
+			if err := store.Append(context.Background(), "/warm/"+tag, []Written{{Type: "test.row.a", Payload: NewObject()}}, nil, "corr", nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if n%2 == 0 {
+			store.http.CloseIdleConnections()
+		}
+		before, opened := d.writes.Load(), d.connections.Load()
+		d.drops.Store(1)
+		subject := fmt.Sprintf("/once/%s/%d", tag, n)
+		err := store.Append(context.Background(), subject, []Written{{Type: "test.row.a", Payload: NewObject()}}, nil, "corr", nil)
+		if err == nil || told(Classify(refused(err, func() *APIError { return ConcurrencyConflict("probe") }))) != "transient" {
+			t.Fatalf("%d: the dropped write gave %v", n, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+		if sent, left := d.writes.Load()-before, d.drops.Load(); sent != 1 || left != 0 {
+			t.Fatalf("%d: %d writes sent, %d drops left", n, sent, left)
+		}
+		events, err := live.Events(context.Background(), subject, false)
+		if err != nil || len(events) != 1 {
+			t.Fatalf("%d: %d events stored, %v", n, len(events), err)
+		}
+		if d.connections.Load() > opened {
+			onNew++
+		} else {
+			onUsed++
+		}
+	}
+	if onNew == 0 || onUsed == 0 {
+		t.Fatalf("%d on a new connection, %d on a used one", onNew, onUsed)
+	}
+}
+
+// feedOf is the events 1, 2, 3 after the id a feed asks for, at most `most` of them.
+func feedOf(a kitAsked, most int) string {
+	after := int64(0)
+	if options, ok := a.json()["options"].(map[string]any); ok {
+		if lower, ok := options["lowerBound"].(map[string]any); ok {
+			after, _ = strconv.ParseInt(fmt.Sprint(lower["id"]), 10, 64)
+		}
+	}
+	out := ""
+	for id := after + 1; id <= 3 && most > 0; id, most = id+1, most-1 {
+		out += eventLine(id)
+	}
+	return out
+}
+
+// breaking is a store whose feed request is dropped once and whose body breaks off twice after one whole event.
+func breaking() func(kitAsked) kitReply {
+	var calls atomic.Int64
+	return func(a kitAsked) kitReply {
+		if strings.HasSuffix(a.path, "/read-events") {
+			id := int64(3)
+			if options, ok := a.json()["options"].(map[string]any); ok {
+				if lower, ok := options["lowerBound"].(map[string]any); ok {
+					id, _ = strconv.ParseInt(fmt.Sprint(lower["id"]), 10, 64)
+				}
+			}
+			return replyOf(200, eventLine(id)+endLine())
+		}
+		switch calls.Add(1) {
+		case 1:
+			return kitReply{noReply: true}
+		case 2, 3:
+			return kitReply{status: 200, body: feedOf(a, 1), ends: endBroken}
+		}
+		return kitReply{status: 200, body: feedOf(a, 3), ends: endOpen}
+	}
+}
+
+func TestFeedTransportFailureIsTransient(t *testing.T) {
+	survives(t, storeAt(t, newStandIn(t, false, breaking()).url))
+}
+
+func TestTlsPeerCloseIsTransient(t *testing.T) {
+	s := newStandIn(t, true, breaking())
+	survives(t, storeAt(t, s.url).WithTLS(s.roots))
+}
+
+func TestFeedProtocolViolationCounts(t *testing.T) {
+	kitPauses(t)
+	notHTTP := newStandIn(t, false, func(kitAsked) kitReply { return kitReply{raw: "NOT HTTP AT ALL\r\n\r\n"} })
+	untrusted := newStandIn(t, true, breaking())
+	for _, store := range []*Store{storeAt(t, notHTTP.url), storeAt(t, untrusted.url)} {
+		f := followStore(t, store)
+		status := f.run.until("halted")
+		f.mu.Lock()
+		seen := len(f.seen)
+		f.mu.Unlock()
+		if fmt.Sprint(status.At("attempts")) != "3" || seen != 0 {
+			t.Fatalf("%v, %d handled", status, seen)
+		}
+	}
+}
+

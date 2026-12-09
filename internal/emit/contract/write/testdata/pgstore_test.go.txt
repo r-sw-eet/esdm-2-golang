@@ -1,0 +1,572 @@
+package esdm
+
+// The PostgreSQL event store of a generated app: its chain beside older releases, its schema beside other sessions,
+// and its append lock; copied into package esdm of the todo app by the package contract/write.
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+func cwKind(f *Failure) string {
+	switch {
+	case f == nil:
+		return "ok"
+	case f.Misconfigured:
+		return "misconfigured"
+	case f.IsTransient():
+		return "transient"
+	}
+	return "counted"
+}
+
+func cwErrKind(err error) string {
+	if err == nil {
+		return "ok"
+	}
+	return cwKind(Classify(err))
+}
+
+// cwConn is a session of its own on a database, beside the app.
+func cwConn(t *testing.T, url string) *pgx.Conn {
+	t.Helper()
+	conn, err := pgx.Connect(context.Background(), url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close(context.Background()) })
+	return conn
+}
+
+func cwExec(t *testing.T, conn *pgx.Conn, sql string) {
+	t.Helper()
+	if _, err := conn.PgConn().Exec(context.Background(), sql).ReadAll(); err != nil {
+		t.Fatalf("%s: %v", sql, err)
+	}
+}
+
+func cwScalar(t *testing.T, conn *pgx.Conn, sql string) string {
+	t.Helper()
+	var out *string
+	if err := conn.QueryRow(context.Background(), "SELECT ("+sql+")::text").Scan(&out); err != nil {
+		t.Fatalf("%s: %v", sql, err)
+	}
+	if out == nil {
+		return "<null>"
+	}
+	return *out
+}
+
+// cwReader is another session that reads the event table and does not let go until the test ends it.
+func cwReader(t *testing.T, url string) pgx.Tx {
+	t.Helper()
+	tx, err := cwConn(t, url).Begin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(context.Background(), "SET LOCAL idle_in_transaction_session_timeout = 0; LOCK TABLE eventstore IN ACCESS SHARE MODE"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	return tx
+}
+
+func cwStore(t *testing.T, url string) *Store {
+	t.Helper()
+	store, err := NewStore(url, "https://it")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(store.Close)
+	return store
+}
+
+func cwPut(store *Store, subject string, preconditions ...Precondition) error {
+	return store.Append(context.Background(), subject, []Written{{Type: "test.row.a", Payload: NewObject()}}, preconditions, "corr", nil)
+}
+
+// cwTimed is how long a call took.
+func cwTimed(call func()) time.Duration {
+	from := time.Now()
+	call()
+	return time.Since(from)
+}
+
+func cwVerified(t *testing.T, store *Store) string {
+	t.Helper()
+	chain, err := store.Verify(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return Text(chain)
+}
+
+func TestParallelAppendsStayIntact(t *testing.T) {
+	url := database(t)
+	stores := [2]*Store{cwStore(t, url), cwStore(t, url)}
+	if failure := stores[0].Probe(context.Background()); failure != nil {
+		t.Fatal(failure)
+	}
+	var wait sync.WaitGroup
+	for w := range 16 {
+		wait.Go(func() {
+			store := stores[w%2]
+			for n := range 25 {
+				refused := n%5 == 4
+				var guards []Precondition
+				if refused {
+					guards = []Precondition{{Subject: "/row/none", Playhead: 5}}
+				}
+				err := store.Append(context.Background(), fmt.Sprintf("/row/%d-%d", w, n), []Written{{Type: "test.row.a", Payload: NewObject("w", Number(w), "n", Number(n))}}, guards, "corr", nil)
+				if (err != nil) != refused {
+					t.Errorf("writer %d event %d: %v", w, n, err)
+				}
+			}
+		})
+	}
+	wait.Wait()
+	if got := cwVerified(t, stores[0]); got != report("", 320, 0) {
+		t.Errorf("verify %s", got)
+	}
+}
+
+// cwOlder is the event table as the release before made it, with 3 events.
+const cwOlder = `
+CREATE TABLE eventstore (
+    id             BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    subject        TEXT        NOT NULL,
+    playhead       BIGINT      NOT NULL,
+    type           TEXT        NOT NULL,
+    source         TEXT        NOT NULL,
+    correlation_id TEXT        NOT NULL,
+    payload        JSONB       NOT NULL,
+    recorded_on    TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    CONSTRAINT eventstore_subject_playhead UNIQUE (subject, playhead)
+);
+CREATE INDEX eventstore_type_idx ON eventstore (type, id);
+INSERT INTO eventstore (subject, playhead, type, source, correlation_id, payload)
+    SELECT '/row/' || n, 1, 'test.row.a', 'https://it', 'corr', jsonb_build_object('n', n) FROM generate_series(1, 3) n;`
+
+func TestOlderStoreBootsAppendsAndVerifies(t *testing.T) {
+	for _, hashed := range []bool{false, true} {
+		url := database(t)
+		conn := cwConn(t, url)
+		hashes := ""
+		if hashed {
+			hashes = "ALTER TABLE eventstore ADD hash TEXT, ADD predecessor_hash TEXT; UPDATE eventstore SET hash = md5(id::text)"
+		}
+		cwExec(t, conn, cwOlder+hashes)
+		older := func() string {
+			return cwScalar(t, conn, "SELECT jsonb_agg(to_jsonb(e) - 'causation_id' - 'predecessor_hash' - 'hash_version' - 'hash' ORDER BY id) FROM eventstore e WHERE id <= 3")
+		}
+		hashesBefore := cwScalar(t, conn, "SELECT string_agg(coalesce(to_jsonb(e) ->> 'hash', '-'), ',' ORDER BY id) FROM eventstore e")
+		before := older()
+		store := cwStore(t, url)
+		if failure := store.Probe(context.Background()); failure != nil {
+			t.Fatal(failure)
+		}
+		for _, n := range []int{4, 5} {
+			if err := cwPut(store, fmt.Sprintf("/row/%d", n)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if failure := cwStore(t, url).Probe(context.Background()); failure != nil {
+			t.Fatal(failure)
+		}
+		if got := cwVerified(t, store); got != report("", 2, 3) {
+			t.Errorf("hashed %t: verify %s", hashed, got)
+		}
+		if older() != before || cwScalar(t, conn, "SELECT string_agg(coalesce(hash, '-'), ',' ORDER BY id) FROM eventstore WHERE id <= 3") != hashesBefore {
+			t.Errorf("hashed %t: the older rows changed: %s", hashed, older())
+		}
+		versions := cwScalar(t, conn, "SELECT string_agg(coalesce(hash_version::text, '-'), ',' ORDER BY id) FROM eventstore")
+		if versions != "-,-,-,1,1" {
+			t.Errorf("hashed %t: versions %s", hashed, versions)
+		}
+		link := cwScalar(t, conn, "SELECT predecessor_hash FROM eventstore WHERE id = 4")
+		third := cwScalar(t, conn, "SELECT hash FROM eventstore WHERE id = 3")
+		if hashed && link != third || !hashed && (link != zeros || third != "<null>") {
+			t.Errorf("hashed %t: row 4 links to %s, row 3 has %s", hashed, link, third)
+		}
+	}
+}
+
+// cwOlderBoot is what the release before this one runs at its boot: a trigger of its own with another hash.
+const cwOlderBoot = `
+CREATE OR REPLACE FUNCTION eventstore_hash_chain() RETURNS trigger AS $$
+BEGIN
+    SELECT hash INTO NEW.predecessor_hash FROM eventstore ORDER BY id DESC LIMIT 1;
+    NEW.hash := md5(NEW.payload::text);
+    RETURN NEW;
+END $$ LANGUAGE plpgsql;
+CREATE OR REPLACE TRIGGER eventstore_hash_chain BEFORE INSERT ON eventstore FOR EACH ROW EXECUTE FUNCTION eventstore_hash_chain();
+INSERT INTO eventstore (subject, playhead, type, source, correlation_id, payload) VALUES ('/row/older', 1, 'test.row.a', 'https://it', 'corr', '{}');`
+
+func TestOlderReleaseKeepsTheChain(t *testing.T) {
+	store := liveStore(t)
+	conn := cwConn(t, store.config.ConnConfig.ConnString())
+	if err := cwPut(store, "/row/1"); err != nil {
+		t.Fatal(err)
+	}
+	cwExec(t, conn, cwOlderBoot)
+	if err := cwPut(store, "/row/2"); err != nil {
+		t.Fatal(err)
+	}
+	if got := cwVerified(t, store); got != report("", 3, 0) {
+		t.Errorf("first verify %s", got)
+	}
+	again := cwStore(t, store.config.ConnConfig.ConnString())
+	if failure := again.Probe(context.Background()); failure != nil {
+		t.Fatal(failure)
+	}
+	if err := cwPut(again, "/row/3"); err != nil {
+		t.Fatal(err)
+	}
+	if got := cwVerified(t, again); got != report("", 4, 0) {
+		t.Errorf("second verify %s", got)
+	}
+	triggers := cwScalar(t, conn, "SELECT string_agg(tgname::text, ',') FROM pg_trigger WHERE tgrelid = 'eventstore'::regclass AND NOT tgisinternal")
+	if triggers != "eventstore_hash_chain_v1" {
+		t.Errorf("triggers %s", triggers)
+	}
+}
+
+func TestCompleteSchemaIsLeftAlone(t *testing.T) {
+	store := liveStore(t)
+	url := store.config.ConnConfig.ConnString()
+	if err := cwPut(store, "/row/0"); err != nil {
+		t.Fatal(err)
+	}
+	reading := cwReader(t, url)
+	again := cwStore(t, url)
+	var appended time.Duration
+	var wait sync.WaitGroup
+	wait.Go(func() {
+		time.Sleep(300 * time.Millisecond)
+		appended = cwTimed(func() {
+			if err := cwPut(store, "/row/1"); err != nil {
+				t.Error(err)
+			}
+		})
+	})
+	var made string
+	took := cwTimed(func() { made = cwKind(again.Prepare(context.Background())) })
+	wait.Wait()
+	if made != "ok" || took > 15*time.Second || appended > 15*time.Second {
+		t.Errorf("schema %s after %s, append after %s", made, took, appended)
+	}
+	_ = reading.Rollback(context.Background())
+}
+
+func TestSchemaChangeGivesWay(t *testing.T) {
+	store := liveStore(t)
+	url := store.config.ConnConfig.ConnString()
+	if err := cwPut(store, "/row/0"); err != nil {
+		t.Fatal(err)
+	}
+	conn := cwConn(t, url)
+	cwExec(t, conn, "ALTER TABLE eventstore ALTER COLUMN correlation_id SET NOT NULL")
+	reading := cwReader(t, url)
+	again := cwStore(t, url)
+	var appended time.Duration
+	var wait sync.WaitGroup
+	wait.Go(func() {
+		time.Sleep(300 * time.Millisecond)
+		appended = cwTimed(func() {
+			if err := cwPut(store, "/row/1"); err != nil {
+				t.Error(err)
+			}
+		})
+	})
+	made := cwKind(again.Prepare(context.Background()))
+	wait.Wait()
+	if made != "transient" || appended > 15*time.Second {
+		t.Errorf("first try %s, append after %s", made, appended)
+	}
+	if err := reading.Rollback(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if second := cwKind(again.Prepare(context.Background())); second != "ok" {
+		t.Errorf("second try %s", second)
+	}
+	if needed := cwScalar(t, conn, "SELECT attnotnull FROM pg_attribute WHERE attrelid = 'eventstore'::regclass AND attname = 'correlation_id'"); needed != "false" {
+		t.Errorf("correlation_id NOT NULL: %s", needed)
+	}
+}
+
+func TestProbeChangesNothing(t *testing.T) {
+	url := database(t)
+	conn := cwConn(t, url)
+	if got := cwKind(cwStore(t, url).Check(context.Background())); got != "misconfigured" {
+		t.Errorf("empty database: %s", got)
+	}
+	objects := "SELECT (SELECT count(*) FROM pg_class WHERE relnamespace = 'public'::regnamespace) + (SELECT count(*) FROM pg_proc WHERE pronamespace = 'public'::regnamespace)"
+	if n := cwScalar(t, conn, objects); n != "0" {
+		t.Errorf("%s objects after the probe", n)
+	}
+	if failure := cwStore(t, url).Prepare(context.Background()); failure != nil {
+		t.Fatal(failure)
+	}
+	reading := cwReader(t, url)
+	var probed string
+	took := cwTimed(func() { probed = cwKind(cwStore(t, url).Check(context.Background())) })
+	if probed != "ok" || took > 2*time.Second {
+		t.Errorf("probe under a read lock: %s after %s", probed, took)
+	}
+	_ = reading.Rollback(context.Background())
+}
+
+func TestConflictIsFoundBeforeAnyChange(t *testing.T) {
+	url := database(t)
+	conn := cwConn(t, url)
+	cwExec(t, conn, cwOlder+" CREATE TABLE other (payload jsonb); CREATE INDEX eventstore_payload ON other USING gin (payload jsonb_path_ops)")
+	shape := func() string {
+		return cwScalar(t, conn, `SELECT (SELECT string_agg(attname || attnotnull, ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'eventstore'::regclass AND attnum > 0)
+			|| (SELECT count(*) FROM pg_trigger WHERE tgrelid = 'eventstore'::regclass) || (SELECT count(*) FROM pg_proc WHERE pronamespace = 'public'::regnamespace)`)
+	}
+	before := shape()
+	if got := cwKind(cwStore(t, url).Prepare(context.Background())); got != "misconfigured" {
+		t.Errorf("schema %s", got)
+	}
+	if after := shape(); after != before {
+		t.Errorf("the table changed from %s to %s", before, after)
+	}
+}
+
+// cwProxy passes the connections to target; seen is told each answer of the server before it goes on.
+func cwProxy(t *testing.T, target string, seen func([]byte)) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		for {
+			client, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			server, err := net.Dial("tcp", target)
+			if err != nil {
+				_ = client.Close()
+				continue
+			}
+			go func() { _, _ = io.Copy(server, client); _ = server.Close() }()
+			go func() {
+				defer client.Close()
+				buf := make([]byte, 64*1024)
+				for {
+					n, err := server.Read(buf)
+					if n > 0 {
+						seen(buf[:n])
+						if _, err := client.Write(buf[:n]); err != nil {
+							return
+						}
+					}
+					if err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	return listener.Addr().String()
+}
+
+// cwHexRun tells whether the bytes hold 64 hex digits in a row, as a hash.
+func cwHexRun(b []byte) bool {
+	run := 0
+	for _, c := range b {
+		if c >= '0' && c <= '9' || c >= 'a' && c <= 'f' {
+			run++
+			if run >= 64 {
+				return true
+			}
+		} else {
+			run = 0
+		}
+	}
+	return false
+}
+
+func TestVerifyReadsInPages(t *testing.T) {
+	store := liveStore(t)
+	url := store.config.ConnConfig.ConnString()
+	conn := cwConn(t, url)
+	all, page := 2*VerifyPage+10, VerifyPage
+	fill := "INSERT INTO eventstore (subject, playhead, type, source, payload) SELECT '/row/' || n, 1, 'test.row.a', 'https://it', jsonb_build_object('n', n) FROM generate_series"
+	// Row by row, because a statement does not see the rows it inserts itself.
+	cwExec(t, conn, fmt.Sprintf("DO $$ BEGIN FOR i IN 1..%d LOOP %s(i, i) n; END LOOP; END $$", all, fill))
+	writer := cwConn(t, url)
+	var pages atomic.Int64
+	address := cwProxy(t, fmt.Sprintf("%s:%d", store.config.ConnConfig.Host, store.config.ConnConfig.Port), func(b []byte) {
+		if cwHexRun(b) && pages.Add(1) == 1 {
+			cwExec(t, writer, fmt.Sprintf("DO $$ BEGIN FOR i IN 20001..20100 LOOP %s(i, i) n; END LOOP; END $$", fill))
+		}
+	})
+	through := cwStore(t, strings.Replace(url, fmt.Sprintf("%s:%d", store.config.ConnConfig.Host, store.config.ConnConfig.Port), address, 1))
+	if got := cwVerified(t, through); got != report("", all, 0) {
+		t.Errorf("verify %s", got)
+	}
+	if pages.Load() < 3 {
+		t.Errorf("%d pages", pages.Load())
+	}
+	if n := cwScalar(t, conn, "SELECT count(*) FROM eventstore"); n != fmt.Sprint(all+100) {
+		t.Errorf("%s rows", n)
+	}
+	cwExec(t, conn, fmt.Sprintf("UPDATE eventstore SET payload = '{}' WHERE id = %d", page+1))
+	chain, err := store.Verify(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chain.At("brokenAt") != fmt.Sprint(page+1) {
+		t.Errorf("verify after the change %s", Text(chain))
+	}
+}
+
+func TestIdleTransactionLosesTheAppendLock(t *testing.T) {
+	store := liveStore(t)
+	other := cwStore(t, store.config.ConnConfig.ConnString())
+	if failure := other.Probe(context.Background()); failure != nil {
+		t.Fatal(failure)
+	}
+	held, release := make(chan struct{}), make(chan struct{})
+	go func() {
+		_ = store.requests.within(context.Background(), time.Minute, func(ctx context.Context, c *pgx.Conn) error {
+			tx, err := c.Begin(ctx)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, fmt.Sprintf("SELECT pg_advisory_xact_lock(%d)", AppendLock)); err != nil {
+				return err
+			}
+			close(held)
+			<-release
+			return tx.Rollback(ctx)
+		})
+	}()
+	<-held
+	var err error
+	took := cwTimed(func() { err = cwPut(other, "/row/1") })
+	close(release)
+	if err != nil || took < time.Second || took > WriteDeadline {
+		t.Errorf("append: %v after %s", err, took)
+	}
+	if err := cwPut(store, "/row/2"); err != nil {
+		t.Fatal(err)
+	}
+	head, err := store.Head(context.Background())
+	if err != nil || head == nil || len(cwRecent(t, store)) != 2 {
+		t.Errorf("head %v, %v", head, err)
+	}
+}
+
+func cwRecent(t *testing.T, store *Store) []StoredEvent {
+	t.Helper()
+	events, err := store.Recent(context.Background(), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return events
+}
+
+type cwLog struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *cwLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *cwLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+func TestAddedColumnDisturbsNoRunningApp(t *testing.T) {
+	log := &cwLog{}
+	slog.SetDefault(slog.New(slog.NewTextHandler(log, nil)))
+	store := liveStore(t)
+	ctx := context.Background()
+	read, err := OpenReadStore(os.Getenv("MONGO_URL"), os.Getenv("MONGO_DB"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.Close()
+	const id = "rows_1"
+	if err := Ensure(ctx, read.DB, store, id, "", Beginning); err != nil {
+		t.Fatal(err)
+	}
+	registry := NewRegistry(read.DB, []string{id}, nil)
+	defer registry.Stopping().End()
+	go RunProjection(registry, store, id, func(StoredEvent) error { return nil }, func(StoredEvent) *string { return new("row") })
+	until := func(position int64) {
+		for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+			if at, err := LoadCursor(ctx, read.DB, id); err == nil && at != nil && *at == position {
+				return
+			}
+		}
+		t.Fatalf("the subscription never reached %d", position)
+	}
+	if err := cwPut(store, "/row/1"); err != nil {
+		t.Fatal(err)
+	}
+	until(1)
+	often := func() []string {
+		got := make([]string, 60)
+		var wait sync.WaitGroup
+		for i := range got {
+			wait.Go(func() {
+				events, err := store.Events(ctx, "/row/1", false)
+				got[i] = fmt.Sprint(len(events), err)
+			})
+		}
+		wait.Wait()
+		return got
+	}
+	for range 5 {
+		often()
+	}
+	cwVerified(t, store)
+	cwExec(t, cwConn(t, store.config.ConnConfig.ConnString()), "ALTER TABLE eventstore ADD COLUMN later text")
+	for _, got := range often() {
+		if got != "1 <nil>" {
+			t.Errorf("a read: %s", got)
+		}
+	}
+	if err := cwPut(store, "/row/2"); err != nil {
+		t.Fatal(err)
+	}
+	until(2)
+	var wait sync.WaitGroup
+	for range 9 {
+		wait.Go(func() {
+			if chain, err := store.Verify(ctx); err != nil || chain.At("intact") != true {
+				t.Errorf("verify %v %v", chain, err)
+			}
+		})
+	}
+	wait.Wait()
+	for _, line := range strings.Split(log.String(), "\n") {
+		if strings.Contains(line, "level=WARN") || strings.Contains(line, "level=ERROR") {
+			t.Errorf("logged: %s", line)
+		}
+	}
+}

@@ -1,0 +1,37 @@
+package listing
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"__MODULE__/esdm"
+)
+
+func TestEventThatBreaksItsSchemaIsNotStored(t *testing.T) {
+	for ty, schema := range EventSchemas {
+		esdm.RegisterEventSchema(ty, schema)
+	}
+	store := testStore(t)
+	id := "c" + strings.ReplaceAll(esdm.MintedId(nil), "-", "")
+	text := func(s string) *string { return &s }
+	var codes any = []any{"CT-1", esdm.Number(7)}
+	odd := Listed{Id: &id, Slug: text("firma"), Name: text("Firma"), District: text("ML"), BranchCodes: &codes, ListedOn: text("2026-01-01")}
+	subject := Subject(id)
+	err := store.Append(context.Background(), subject, []esdm.Written{odd.Wire()}, []esdm.Precondition{esdm.UnchangedSince(subject, "")}, "c", nil)
+	refused, ok := err.(*esdm.APIError)
+	if !ok {
+		t.Fatalf("the append gave %v", err)
+	}
+	status, body := refused.ToHttp()
+	if status != 400 || body.At("error") != "INVALID_INPUT" || body.At("details").(*esdm.Object).At("errorCode") != "SCHEMA_MISMATCH" {
+		t.Fatalf("%d %v", status, body)
+	}
+	if message, _ := body.At("message").(string); !strings.Contains(message, "branchCodes[1]") {
+		t.Fatalf("the message %q", message)
+	}
+	events, err := store.Events(context.Background(), subject, false)
+	if err != nil || len(events) != 0 {
+		t.Fatalf("stored: %v %v", events, err)
+	}
+}

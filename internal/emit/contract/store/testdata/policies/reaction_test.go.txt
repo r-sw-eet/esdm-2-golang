@@ -1,0 +1,244 @@
+package policies
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+
+	"__MODULE__/esdm"
+	"__MODULE__/managers"
+	"__MODULE__/members"
+	"__MODULE__/process"
+)
+
+const (
+	block = "policy_block_on_fee_1"
+	stock = "policy_stock_first_copy_1"
+	// policyCopy is the id of the copy that `stock-first-copy` mints for the event "41" (suite `minted-id-v5`, case `policy`).
+	policyCopy = "99099b40-de1f-59a6-ae15-ec9d08d9bfa4"
+)
+
+func readStore(t *testing.T) *mongo.Database {
+	t.Helper()
+	client, err := mongo.Connect(options.Client().ApplyURI(os.Getenv("ESDM_IT_MONGO_URL")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := client.Database("it_" + fmt.Sprint(time.Now().UnixNano()))
+	t.Cleanup(func() {
+		_ = db.Drop(context.Background())
+		_ = client.Disconnect(context.Background())
+	})
+	return db
+}
+
+func eventually(t *testing.T, what string, done func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if done() {
+			return
+		}
+	}
+	t.Fatalf("never: %s", what)
+}
+
+func unique(prefix string) string {
+	return fmt.Sprintf("%s%d", prefix, time.Now().UnixNano())
+}
+
+func put(t *testing.T, store *esdm.Store, ty, subject string, payload *esdm.Object) {
+	t.Helper()
+	if err := store.Append(context.Background(), subject, []esdm.Written{{Type: ty, Payload: payload}}, nil, "corr", nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func newest(t *testing.T, store *esdm.Store, subject string) esdm.StoredEvent {
+	t.Helper()
+	events, err := store.Events(context.Background(), subject, false)
+	if err != nil || len(events) == 0 {
+		t.Fatalf("the events of %s: %v", subject, err)
+	}
+	return events[len(events)-1]
+}
+
+func of(t *testing.T, store *esdm.Store, subject, ty string) []esdm.StoredEvent {
+	t.Helper()
+	events, err := store.Events(context.Background(), subject, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []esdm.StoredEvent
+	for _, e := range events {
+		if e.Type == ty {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// meta is the correlation and the causation an event was stored with.
+func meta(e esdm.StoredEvent) [2]string {
+	var data struct {
+		NimbusMeta struct{ Correlationid, Causationid string }
+	}
+	_ = json.Unmarshal(e.Data, &data)
+	return [2]string{data.NimbusMeta.Correlationid, data.NimbusMeta.Causationid}
+}
+
+func title(id string) *esdm.Object {
+	return esdm.NewObject("id", id, "title", "T", "authors", "A", "isbn", "i", "year", esdm.Number(2020), "subjects", []any{"S"},
+		"genre", "g", "branch", "b", "lat", esdm.Number(1), "lng", esdm.Number(2), "inventoryNumber", "n-"+id, "shelfMark", "s")
+}
+
+// cataloged is the event "41" of the title t1, as the feed would give it.
+func cataloged() esdm.StoredEvent {
+	data, _ := json.Marshal(map[string]any{"payload": title("t1"), "nimbusMeta": map[string]any{"correlationid": "c"}})
+	return esdm.StoredEvent{ID: "41", Subject: "/title/t1", Type: "library.title.title-cataloged", Data: data}
+}
+
+func TestReactionCreateKeepsUuidv5(t *testing.T) {
+	store := testStore(t)
+	for range 2 {
+		if err := OnStockFirstCopy(context.Background(), store, cataloged()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if cause := esdm.CausationId(stock, "41", 0); esdm.MintedId(&cause) != policyCopy {
+		t.Fatal("the minted id is not the one of the suite")
+	}
+	if copies := of(t, store, "/copy/"+policyCopy, "library.copy.copy-added"); len(copies) != 1 {
+		t.Fatalf("%d copies", len(copies))
+	}
+}
+
+func TestReactionCommandCarriesItsOwnId(t *testing.T) {
+	store := testStore(t)
+	if err := OnStockFirstCopy(context.Background(), store, cataloged()); err != nil {
+		t.Fatal(err)
+	}
+	own := esdm.CausationId(stock, "41", 0)
+	if copies := of(t, store, "/copy/"+policyCopy, "library.copy.copy-added"); len(copies) != 1 || meta(copies[0]) != [2]string{own, own} {
+		t.Fatalf("the copy %v", copies)
+	}
+	db := readStore(t)
+	engine := process.NewEngine(esdm.NewRegistry(db, nil, []string{"loan-watch"}), store, managers.LoanWatch{Store: store})
+	key, fine := unique("l"), unique("f")
+	command := fmt.Sprintf("loan-watch:%s:1:0", key)
+	instance := bson.D{{Key: "_id", Value: key}, {Key: "state", Value: bson.D{{Key: "id", Value: key}}}, {Key: "position", Value: int64(1)},
+		{Key: "retired", Value: false}, {Key: "retiredAt", Value: nil}, {Key: "timers", Value: bson.D{}}, {Key: "nextDue", Value: nil},
+		{Key: "outbox", Value: bson.A{bson.D{{Key: "id", Value: command}, {Key: "command", Value: "charge-fine"}, {Key: "type", Value: "library.fine.charge-fine"},
+			{Key: "data", Value: bson.D{{Key: "id", Value: fine}, {Key: "loanId", Value: key}, {Key: "readerId", Value: "r1"}, {Key: "amount", Value: int64(200)}}}}}},
+		{Key: "halted", Value: nil}}
+	if _, err := engine.Rows().InsertOne(context.Background(), instance); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Dispatch(key); err != nil {
+		t.Fatal(err)
+	}
+	// charge-fine mints the id of its fine from the command id.
+	if charged := of(t, store, "/fine/"+esdm.MintedId(&command), "library.fine.fine-charged"); len(charged) != 1 || meta(charged[0]) != [2]string{command, command} {
+		t.Fatalf("the fine %v", charged)
+	}
+}
+
+func TestRepeatedReactionHasOneEffect(t *testing.T) {
+	store := testStore(t)
+	titleID := unique("t")
+	put(t, store, "library.title.title-cataloged", "/title/"+titleID, title(titleID))
+	event := newest(t, store, "/title/"+titleID)
+	var wg sync.WaitGroup
+	errs := make([]error, 3)
+	for i := range 2 {
+		wg.Go(func() { errs[i] = OnStockFirstCopy(context.Background(), store, event) })
+	}
+	wg.Wait()
+	errs[2] = OnStockFirstCopy(context.Background(), store, event)
+	if err := errorsOf(errs); err != nil {
+		t.Fatal(err)
+	}
+	cause := esdm.CausationId(stock, event.ID, 0)
+	if copies := of(t, store, "/copy/"+esdm.MintedId(&cause), "library.copy.copy-added"); len(copies) != 1 || meta(copies[0])[1] != cause {
+		t.Fatalf("the copies %v", copies)
+	}
+
+	reader, fine := unique("r"), unique("f")
+	put(t, store, "library.reader.reader-registered", "/reader/"+reader, esdm.NewObject("id", reader, "name", "R", "email", reader+"@example.org"))
+	put(t, store, "library.reader.card-issued", "/reader/"+reader, esdm.NewObject("id", reader, "cardNumber", "n", "validUntil", "2099-01-01"))
+	put(t, store, "library.fine.fine-charged", "/fine/"+fine, esdm.NewObject("id", fine, "readerId", reader, "loanId", "l1", "amount", esdm.Number(200)))
+	charged := newest(t, store, "/fine/"+fine)
+	if err := OnBlockOnFee(context.Background(), store, charged); err != nil {
+		t.Fatal(err)
+	}
+	if _, refused := members.RunUnblockReader(context.Background(), store, esdm.NewObject("id", reader), "corr", nil); refused != nil {
+		t.Fatal(refused)
+	}
+	if err := OnBlockOnFee(context.Background(), store, charged); err != nil {
+		t.Fatal(err)
+	}
+	blocked := of(t, store, "/reader/"+reader, "library.reader.reader-blocked")
+	if len(blocked) != 1 || meta(blocked[0])[1] != esdm.CausationId(block, charged.ID, 0) {
+		t.Fatalf("blocked %v", blocked)
+	}
+	if last := newest(t, store, "/reader/"+reader); last.Type != "library.reader.reader-unblocked" {
+		t.Fatalf("the reader ends with %s", last.Type)
+	}
+}
+
+func errorsOf(errs []error) error {
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestReactionToAMalformedIdIsFinal(t *testing.T) {
+	store := testStore(t)
+	db := readStore(t)
+	if err := esdm.Ensure(context.Background(), db, store, block, "", esdm.End); err != nil {
+		t.Fatal(err)
+	}
+	fine := unique("e")
+	put(t, store, "library.fine.fine-charged", "/fine/"+fine, esdm.NewObject("id", fine, "readerId", "a.1", "loanId", "l1", "amount", esdm.Number(200)))
+	last := newest(t, store, "/fine/"+fine)
+	position, _ := esdm.Position(last.ID)
+	var sends atomic.Int64
+	registry := esdm.NewRegistry(db, []string{block}, nil)
+	ran := make(chan struct{})
+	go func() {
+		defer close(ran)
+		esdm.RunProjection(registry, store, block, func(event esdm.StoredEvent) error {
+			if event.ID == last.ID {
+				sends.Add(1)
+			}
+			return OnBlockOnFee(context.Background(), store, event)
+		}, KeyBlockOnFee)
+	}()
+	defer func() { registry.Stopping().End(); <-ran }()
+	eventually(t, "the cursor is past the event", func() bool {
+		cursor, err := esdm.LoadCursor(context.Background(), db, block)
+		return err == nil && cursor != nil && *cursor >= position
+	})
+	var row bson.D
+	if err := db.Collection(esdm.Subscriptions).FindOne(context.Background(), bson.D{{Key: "_id", Value: block}}).Decode(&row); err != nil {
+		t.Fatal(err)
+	}
+	attempts, _ := esdm.Integer(esdm.Field(row, "attempts"))
+	if esdm.Field(row, "state") != "running" || attempts != 0 || sends.Load() != 1 {
+		t.Fatalf("the row %v after %d sends", row, sends.Load())
+	}
+	if head, err := store.Head(context.Background()); err != nil || head == nil || *head != position {
+		t.Fatalf("stored after the event: the head %v, %v", head, err)
+	}
+}

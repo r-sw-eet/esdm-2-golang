@@ -1,0 +1,83 @@
+package dcb
+
+import (
+	"context"
+
+	"__MODULE__/esdm"
+)
+
+// Rules is what a command brings to the boundaries its write touches.
+type Rules struct {
+	// Bound is the instance the command is bound to (section 8), judged whatever its events are.
+	Bound *Bound
+	// Allowed are the invariants that do not stop the command while they are broken already.
+	Allowed []string
+}
+
+// readBegins is what a test does before the boundary module reads the store: what, "head" or "query".
+var readBegins func(what string)
+
+func reading(what string) {
+	if readBegins != nil {
+		readBegins(what)
+	}
+}
+
+// Guard is M15 `guard`: one read and one append condition over every instance the new events touch (section 4, steps 2
+// to 4), and the boundary a lost race is reported on; none of both when the write touches no instance.
+func Guard(ctx context.Context, store *esdm.Store, command string, written []esdm.Written, rules Rules) ([]esdm.Precondition, string, *esdm.APIError) {
+	events := make([]Event, len(written))
+	for i, w := range written {
+		data, _ := w.Payload.(*esdm.Object)
+		events[i] = Event{Type: w.Type, Data: data}
+	}
+	instances := Plan(Boundaries, events, rules.Bound)
+	if len(instances) == 0 {
+		return nil, "", nil
+	}
+	stored, unchanged, err := read(ctx, store, Selector(instances))
+	if err != nil {
+		return nil, "", esdm.StoreAPIError(err)
+	}
+	for _, instance := range instances {
+		if invariant, broken := Check(instance, stored, events, rules.Allowed); broken {
+			return nil, "", Refuse(command, instance.Boundary.Name, invariant)
+		}
+	}
+	return []esdm.Precondition{unchanged}, instances[len(instances)-1].Boundary.Name, nil
+}
+
+// Guarded is the guard of one command for esdm.CreateChecked and esdm.MutateChecked.
+func Guarded(store *esdm.Store, command string, rules Rules) esdm.Guard {
+	return func(ctx context.Context, written []esdm.Written) ([]esdm.Precondition, string, *esdm.APIError) {
+		return Guard(ctx, store, command, written, rules)
+	}
+}
+
+// stored are events of the store as the boundaries read them.
+func stored(events []esdm.StoredEvent) []Event {
+	out := make([]Event, len(events))
+	for i, e := range events {
+		data, _ := e.Payload().(*esdm.Object)
+		out[i] = Event{Type: e.Type, Data: data}
+	}
+	return out
+}
+
+// Way is one way of a criteria to find an instance, as Found reads it.
+type Way struct {
+	Asked []Pair
+	Given []Given
+	Fixed []Pair
+}
+
+// Touching are the instances an event finds by the ways of a criteria.
+func Touching(data *esdm.Object, ways ...Way) []*esdm.Object {
+	var out []*esdm.Object
+	for _, w := range ways {
+		if keys, ok := Found(data, w.Asked, w.Given, w.Fixed); ok {
+			out = append(out, keys)
+		}
+	}
+	return out
+}

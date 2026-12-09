@@ -1,0 +1,54 @@
+package esdm
+
+// The vector store-time on the app's EventSourcingDB client: each time comes in a feed line of a stand-in store and is
+// read as the process engine reads it. Copied in by internal/emit/contract/vectors.
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+)
+
+func TestVStoreTime(t *testing.T) {
+	cases := loadVectors(t, "store-time", "time")
+	for _, c := range cases {
+		line := fmt.Sprintf(`{"type":"event","data":{"specversion":"1.0","id":"1","time":%q,"source":"https://it","subject":"/row/a",`+
+			`"type":"test.row.a","datacontenttype":"application/json","data":{"payload":{},"nimbusMeta":{}}}}`+"\n", c.input.At("time"))
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Server", "EventSourcingDB/1.3.0")
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			_, _ = w.Write([]byte(line))
+			w.(http.Flusher).Flush()
+			<-time.After(2 * time.Second)
+		}))
+		store, err := NewStore(server.URL, "token", "https://it")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		feed, err := store.Observe(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		event, err := feed.Next(ctx)
+		feed.Close()
+		cancel()
+		server.CloseClientConnections()
+		server.Close()
+		if err != nil {
+			t.Fatalf("%s: %v", c.id, err)
+		}
+		at, err := time.Parse(time.RFC3339Nano, event.Time)
+		got := ISO(at)
+		if err != nil {
+			got = err.Error()
+		}
+		if want := c.expect.At("value"); got != want {
+			t.Errorf("store-time/%s: got %s, want %v", c.id, got, want)
+		}
+	}
+	t.Logf("store-time: %d cases asked", len(cases))
+}

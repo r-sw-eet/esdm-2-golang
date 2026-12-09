@@ -1,0 +1,394 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"__MODULE__/esdm"
+)
+
+// The connections to PostgreSQL: how many there are, when one is given up, what the server does with it, and the pages
+// and the order of the feed.
+
+const sessions = "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND application_name <> 'test' AND backend_type = 'client backend'"
+
+func putRow(store *esdm.Store, subject string) error {
+	return store.Append(context.Background(), subject, []esdm.Written{{Type: "test.row.a", Payload: esdm.NewObject("a", int64(1))}}, nil, "corr", nil)
+}
+
+func readRow(store *esdm.Store, subject string) error {
+	_, err := esdm.Load[any](context.Background(), store, subject, nil)
+	return err
+}
+
+// judged is how the runtime takes the outcome of a call.
+func judged(err error) string {
+	if err == nil {
+		return "ok"
+	}
+	failure := esdm.Classify(err)
+	switch {
+	case failure.Misconfigured:
+		return "misconfigured"
+	case failure.IsTransient():
+		return "transient"
+	}
+	return "counted"
+}
+
+func (x *kitApp) count(query string) int64 {
+	x.t.Helper()
+	var n int64
+	if err := adminConn(x.t, x.s.eventStore.databaseURL).QueryRow(context.Background(), query).Scan(&n); err != nil {
+		x.t.Fatal(err)
+	}
+	return n
+}
+
+func (x *kitApp) sql(statements string) {
+	x.t.Helper()
+	if _, err := adminConn(x.t, x.s.eventStore.databaseURL).Exec(context.Background(), statements); err != nil {
+		x.t.Fatal(err)
+	}
+}
+
+// storeBehind is an event store of the app's database that it reaches through a proxy.
+func storeBehind(t *testing.T, x *kitApp) (*proxy, *esdm.Store) {
+	p := newProxy(t, storeAddress(x.s.eventStore))
+	behind := x.s
+	behind.eventStore = withStoreAddress(x.s.eventStore, p.address())
+	store, err := openEventStore(behind)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { closeStore(store) })
+	return p, store
+}
+
+func TestPostgresFeedWaitsForOpenTransactions(t *testing.T) {
+	x := starting(t)
+	// The statement of one writer stands still after it drew its position, its transaction open.
+	x.sql(`CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.subject = '/row/0' AND NEW.playhead = 2 THEN PERFORM pg_sleep(1); END IF; RETURN NULL; END $$;
+		CREATE TRIGGER slow AFTER INSERT ON eventstore FOR EACH ROW EXECUTE FUNCTION slow()`)
+	name := freshName("r")
+	n := &notes{store: x.a.store}
+	f := follow(t, mongoClient(t, name).Database(name), "rows_1", n, nil)
+	var writers sync.WaitGroup
+	for w := range 16 {
+		store, err := openEventStore(x.s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { closeStore(store) })
+		writers.Go(func() {
+			for range 6 {
+				if err := putRow(store, fmt.Sprintf("/row/%d", w)); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	writers.Wait()
+	f.until("running", x.head())
+	seen := n.handled()
+	var want []int64
+	for position := int64(1); position <= 96; position++ {
+		want = append(want, position)
+	}
+	if !slices.Equal(seen, want) {
+		t.Fatalf("%d seen: %v", len(seen), seen)
+	}
+}
+
+func TestFeedPageEndsAtItsSize(t *testing.T) {
+	x := starting(t)
+	for n, mib := range []int{9, 5, 5, 5, 0} {
+		big := []esdm.Written{{Type: "test.row.a", Payload: esdm.NewObject("a", strings.Repeat("x", mib*1_048_576))}}
+		if err := x.a.store.Append(context.Background(), fmt.Sprintf("/row/%d/", n), big, nil, "corr", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	feed, err := x.a.store.Observe(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer feed.Close()
+	marking := adminConn(t, x.s.eventStore.databaseURL)
+	var seen []string
+	// The feed reads its next page once the last event of a page is handed over, so each mark comes before that
+	// handover and a pause after it lets the read end first.
+	for position := int64(1); position <= 5; position++ {
+		if _, err := marking.Exec(context.Background(), "UPDATE eventstore SET subject = subject || '+' WHERE id > $1", position-1); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		event, err := feed.Next(ctx)
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen = append(seen, fmt.Sprintf("%s:%d", event.ID, strings.Count(event.Subject, "+")))
+		time.Sleep(500 * time.Millisecond)
+	}
+	if want := []string{"1:0", "2:1", "3:1", "4:3", "5:3"}; !slices.Equal(seen, want) {
+		t.Fatalf("seen %v", seen)
+	}
+}
+
+func TestOtherIsolationDefaultOfTheDatabase(t *testing.T) {
+	x := starting(t)
+	x.sql("ALTER DATABASE " + x.databaseName() + " SET default_transaction_isolation = 'repeatable read'")
+	var passed atomic.Int64
+	var runs sync.WaitGroup
+	for who := range 2 {
+		store, err := openEventStore(x.s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { closeStore(store) })
+		runs.Go(func() {
+			for n := range 150 {
+				if err := putRow(store, fmt.Sprintf("/own/%d-%d", who, n)); err != nil {
+					t.Error(err)
+					return
+				}
+				shared := fmt.Sprintf("/shared/%d", n)
+				written := []esdm.Written{{Type: "test.row.a", Payload: esdm.NewObject()}}
+				err := store.Append(context.Background(), shared, written, []esdm.Precondition{esdm.UnchangedSince(shared, "")}, "corr", nil)
+				var lost *esdm.PreconditionFailed
+				switch {
+				case err == nil:
+					passed.Add(1)
+				case !errors.As(err, &lost):
+					t.Errorf("%s: %v", shared, err)
+				}
+			}
+		})
+	}
+	runs.Wait()
+	if stored := x.count("SELECT count(*) FROM eventstore WHERE subject LIKE '/shared/%'"); passed.Load() != 150 || stored != 150 {
+		t.Fatalf("%d passed, %d stored", passed.Load(), stored)
+	}
+	if verified := x.ops("verify"); verified.code != 0 {
+		t.Fatalf("verify: %d %s", verified.code, verified.out)
+	}
+}
+
+func (x *kitApp) databaseName() string {
+	x.t.Helper()
+	var name string
+	if err := adminConn(x.t, x.s.eventStore.databaseURL).QueryRow(context.Background(), "SELECT current_database()").Scan(&name); err != nil {
+		x.t.Fatal(err)
+	}
+	return name
+}
+
+func TestSilentConnectionsAreReplaced(t *testing.T) {
+	x := starting(t)
+	p, behind := storeBehind(t, x)
+	name := freshName("r")
+	db := mongoClient(t, name).Database(name)
+	var all []*notes
+	var followers []*follower
+	var states []func() [][2]string
+	for n := range 4 {
+		seen := &notes{store: behind}
+		f := follow(t, db, fmt.Sprintf("rows%d_1", n), seen, nil)
+		all, followers, states = append(all, seen), append(followers, f), append(states, watchedStates(t, f))
+	}
+	if err := putRow(behind, "/row/1"); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range followers {
+		f.until("running", at(1))
+	}
+	var reads sync.WaitGroup
+	for range 60 {
+		reads.Go(func() { _ = readRow(behind, "/row/1") })
+	}
+	reads.Wait()
+	p.freeze()
+	if err := putRow(x.a.store, "/row/2"); err != nil {
+		t.Fatal(err)
+	}
+	from := time.Now()
+	for _, seen := range all {
+		eventually(t, "event 2", func() bool { return slices.Equal(seen.handled(), []int64{1, 2}) })
+	}
+	if took := time.Since(from); took >= 20*time.Second {
+		t.Fatalf("event 2 after %s", took)
+	}
+	for n, shown := range states {
+		for _, state := range shown() {
+			if state[0] == "halted" || state[1] != "0" {
+				t.Fatalf("follower %d: %v", n, shown())
+			}
+		}
+	}
+}
+
+func TestReadOnlyServerIsLeft(t *testing.T) {
+	x := starting(t)
+	store := x.a.store
+	if err := putRow(store, "/row/0"); err != nil {
+		t.Fatal(err)
+	}
+	test := adminConn(t, x.s.eventStore.databaseURL)
+	database := x.databaseName()
+	for _, statement := range []string{"ALTER DATABASE " + database + " SET default_transaction_read_only = on",
+		"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND application_name <> 'test'"} {
+		if _, err := test.Exec(context.Background(), statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for n := 1; n <= 4; n++ {
+		if got := judged(putRow(store, fmt.Sprintf("/row/%d", n))); got != "transient" {
+			t.Fatalf("append %d: %s", n, got)
+		}
+	}
+	if _, err := test.Exec(context.Background(), "ALTER DATABASE "+database+" RESET default_transaction_read_only"); err != nil {
+		t.Fatal(err)
+	}
+	from := time.Now()
+	for judged(putRow(store, "/row/5")) != "ok" {
+		if time.Since(from) > 60*time.Second {
+			t.Fatal("no append for 60 s")
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if err := putRow(store, "/row/6"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// lockedTable is a session of the test that holds the event table until the test ends it.
+func lockedTable(t *testing.T, x *kitApp) func() {
+	holding := adminConn(t, x.s.eventStore.databaseURL)
+	if _, err := holding.Exec(context.Background(), "BEGIN; LOCK TABLE eventstore IN ACCESS EXCLUSIVE MODE"); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if _, err := holding.Exec(context.Background(), "ROLLBACK"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestServerEndsWhatWasGivenUp(t *testing.T) {
+	x := starting(t)
+	release := lockedTable(t, x)
+	type outcome struct {
+		kind string
+		took time.Duration
+	}
+	timed := func(call func() error) outcome {
+		from := time.Now()
+		kind := judged(call())
+		return outcome{kind, time.Since(from)}
+	}
+	var load, append_ outcome
+	var calls sync.WaitGroup
+	calls.Go(func() { load = timed(func() error { return readRow(x.a.store, "/row/1") }) })
+	calls.Go(func() { append_ = timed(func() error { return putRow(x.a.store, "/row/1") }) })
+	calls.Wait()
+	if load.kind != "transient" || load.took < 9900*time.Millisecond || load.took >= 19*time.Second {
+		t.Fatalf("the load: %v", load)
+	}
+	if append_.kind != "transient" || append_.took < 19900*time.Millisecond || append_.took >= 35*time.Second {
+		t.Fatalf("the append: %v", append_)
+	}
+	eventually(t, "no session waits", func() bool {
+		return x.count(sessions+" AND wait_event_type = 'Lock'") == 0
+	}, 10*time.Second)
+	release()
+	time.Sleep(5 * time.Second)
+	if stored := x.count("SELECT count(*) FROM eventstore"); stored != 0 {
+		t.Fatalf("%d stored", stored)
+	}
+	if err := putRow(x.a.store, "/row/1"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReplacedConnectionsDoNotPileUp(t *testing.T) {
+	x := starting(t)
+	p, behind := storeBehind(t, x)
+	if err := putRow(x.a.store, "/row/1"); err != nil {
+		t.Fatal(err)
+	}
+	var done atomic.Int64
+	var stop atomic.Bool
+	var callers sync.WaitGroup
+	for range 60 {
+		callers.Go(func() {
+			for !stop.Load() {
+				if readRow(behind, "/row/1") == nil {
+					done.Add(1)
+				}
+			}
+		})
+	}
+	for round := 1; round <= 5; round++ {
+		eventually(t, "loads", func() bool { return done.Load() > 0 })
+		p.freeze()
+		time.Sleep(50 * time.Millisecond)
+		done.Store(0)
+		from := time.Now()
+		for done.Load() == 0 {
+			if time.Since(from) > 30*time.Second {
+				t.Fatalf("no load in round %d", round)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		p.dropFrozen()
+	}
+	stop.Store(true)
+	callers.Wait()
+	closeStore(x.a.store)
+	time.Sleep(30 * time.Second)
+	if held := x.count(sessions); held > 10 {
+		t.Fatalf("%d sessions", held)
+	}
+}
+
+func TestLongSchemaChangeIsCompleted(t *testing.T) {
+	if os.Getenv("ESDM_FULL") == "" {
+		t.Skip("full tier: ESDM_FULL=1")
+	}
+	x := starting(t)
+	for n := 1; n <= 3; n++ {
+		if err := putRow(x.a.store, fmt.Sprintf("/row/%d", n)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var index string
+	query := "SELECT indexname::text FROM pg_indexes WHERE tablename = 'eventstore' AND indexdef NOT LIKE '%UNIQUE%' LIMIT 1"
+	if err := adminConn(t, x.s.eventStore.databaseURL).QueryRow(context.Background(), query).Scan(&index); err != nil {
+		t.Fatal(err)
+	}
+	x.sql("DROP INDEX " + index + `;
+		CREATE FUNCTION slow() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(25); END $$;
+		CREATE EVENT TRIGGER slow ON ddl_command_end EXECUTE FUNCTION slow()`)
+	t.Cleanup(func() { x.sql("DROP EVENT TRIGGER IF EXISTS slow") })
+	a, refused := stores(x.s)
+	if refused != nil {
+		t.Fatal(refused.message)
+	}
+	t.Cleanup(func() { closeStore(a.store); a.read.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	if refused := ProbeStores(ctx, a); refused != nil {
+		t.Fatal(refused.message)
+	}
+	if n := x.count("SELECT count(*) FROM pg_indexes WHERE indexname = '" + index + "'"); n != 1 {
+		t.Fatalf("%d indexes %s", n, index)
+	}
+}

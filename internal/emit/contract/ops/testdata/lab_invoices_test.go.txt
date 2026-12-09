@@ -1,0 +1,45 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"strconv"
+	"testing"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+
+	"__MODULE__/esdm"
+	"__MODULE__/work"
+)
+
+// A read model whose key is a field of its own, not the id of the aggregate.
+
+func eventAt(position int, ty, subject string, payload map[string]any) esdm.StoredEvent {
+	data, _ := json.Marshal(map[string]any{"payload": payload})
+	return esdm.StoredEvent{ID: strconv.Itoa(position), Type: ty, Subject: subject, Data: data}
+}
+
+func TestRowKeyIsTheDeclaredField(t *testing.T) {
+	x := ready(t)
+	raised := eventAt(1, "lab.invoice.invoice-raised", "/invoice/i1", map[string]any{"id": "i1", "invoiceNumber": "R-7"})
+	printed := eventAt(2, "lab.invoice.invoice-printed", "/invoice/i1", map[string]any{"id": "i1"})
+	if key := work.KeyInvoices(raised); key == nil || *key != "R-7" || work.KeyInvoices(printed) != nil {
+		t.Fatalf("keys %v %v", key, work.KeyInvoices(printed))
+	}
+	for _, e := range []esdm.StoredEvent{raised, printed} {
+		if err := work.ProjectInvoices(context.Background(), x.db(), e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cursor, err := x.db().Collection("rm_invoices").Find(context.Background(), bson.D{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []bson.D
+	if err := cursor.All(context.Background(), &rows); err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || esdm.Field(rows[0], "_id") != "R-7" || esdm.Field(rows[0], "id") != nil {
+		t.Fatalf("rows %v", rows)
+	}
+}

@@ -1,0 +1,72 @@
+package main
+
+import (
+	"context"
+	"net/url"
+	"testing"
+
+	"github.com/jackc/pgx/v5"
+
+	"__MODULE__/esdm"
+)
+
+func cwSQL(t *testing.T, sql string) {
+	t.Helper()
+	conn, err := pgx.Connect(context.Background(), settingsFromEnv().eventStore.databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(context.Background())
+	if _, err := conn.Exec(context.Background(), sql); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// cwRefusingReads is the event store with a column of a type the app does not read: an error that is neither an outage
+// nor a setting.
+func cwRefusingReads(t *testing.T, a *app) *esdm.Store {
+	t.Helper()
+	cwSQL(t, "ALTER TABLE eventstore ALTER COLUMN playhead TYPE text")
+	return a.store
+}
+
+// cwReadsAgain gives the column its type back, and a store whose connections made no plans for the other type.
+func cwReadsAgain(t *testing.T, _ *app) *esdm.Store {
+	t.Helper()
+	cwSQL(t, "ALTER TABLE eventstore ALTER COLUMN playhead TYPE bigint USING playhead::bigint")
+	store, err := openEventStore(settingsFromEnv())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(store.Close)
+	return store
+}
+
+// cwSmall is the event store with one connection for requests and one for feeds.
+func cwSmall(t *testing.T) *esdm.Store {
+	t.Helper()
+	s := settingsFromEnv()
+	store, err := esdm.SizedStore(s.eventStore.databaseURL, s.source, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(store.Close)
+	return store
+}
+
+// cwThrough is the event store of the test with its address replaced by the one via gives for it.
+func cwThrough(t *testing.T, via func(address string) string) *esdm.Store {
+	t.Helper()
+	s := settingsFromEnv()
+	at, err := url.Parse(s.eventStore.databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at.Host = via(at.Host)
+	s.eventStore.databaseURL = at.String()
+	store, err := openEventStore(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store
+}

@@ -1,0 +1,160 @@
+package policies_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"net/http"
+	"os"
+	"strings"
+	"testing"
+
+	"library/esdm"
+	"library/policies"
+)
+
+func store(t *testing.T) *esdm.Store {
+	t.Helper()
+	s, err := esdm.NewStore(os.Getenv("ESDB_URL"), os.Getenv("ESDB_API_TOKEN"), "https://esdm-extensions.io/library")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func unique(prefix string) string {
+	return fmt.Sprintf("%s%d", prefix, rand.Int64())
+}
+
+// event is an event as the feed gives it, with an id no other run has.
+func event(ty, subject string, payload *esdm.Object) esdm.StoredEvent {
+	data, _ := json.Marshal(map[string]any{"payload": json.RawMessage(esdm.Text(payload))})
+	return esdm.StoredEvent{ID: fmt.Sprint(rand.Int64N(1 << 50)), Type: ty, Subject: subject, Source: "https://esdm-extensions.io/library", Data: data}
+}
+
+type stored struct {
+	Subject, Type, Causation string
+	Payload                  map[string]any
+}
+
+// under are the events of a subject and the subjects below it.
+func under(t *testing.T, subject string) []stored {
+	t.Helper()
+	body, _ := json.Marshal(map[string]any{"subject": subject, "options": map[string]any{"recursive": true}})
+	request, _ := http.NewRequest("QUERY", os.Getenv("ESDB_URL")+"/api/v2/data/read-events", bytes.NewReader(body))
+	request.Header.Set("Authorization", "Bearer "+os.Getenv("ESDB_API_TOKEN"))
+	request.Header.Set("Content-Type", "application/json")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	text, _ := io.ReadAll(response.Body)
+	var out []stored
+	for _, line := range bytes.Split(text, []byte("\n")) {
+		var item struct {
+			Type string `json:"type"`
+			Data struct {
+				Subject string `json:"subject"`
+				Type    string `json:"type"`
+				Data    struct {
+					Payload map[string]any `json:"payload"`
+					Meta    struct {
+						Causation string `json:"causationid"`
+					} `json:"nimbusMeta"`
+				} `json:"data"`
+			} `json:"data"`
+		}
+		if json.Unmarshal(line, &item) == nil && item.Type == "event" {
+			out = append(out, stored{item.Data.Subject, item.Data.Type, item.Data.Data.Meta.Causation, item.Data.Data.Payload})
+		}
+	}
+	return out
+}
+
+func put(t *testing.T, s *esdm.Store, subject, ty string, payload *esdm.Object) {
+	t.Helper()
+	if err := s.Append(context.Background(), subject, []esdm.Written{{Type: ty, Payload: payload}}, nil, "react-test", nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func reader(t *testing.T, s *esdm.Store, id string) {
+	t.Helper()
+	put(t, s, "/reader/"+id, "library.reader.reader-registered", esdm.NewObject("id", id, "name", "R", "email", id+"@x", "status", "registered"))
+	put(t, s, "/reader/"+id, "library.reader.card-issued", esdm.NewObject("id", id, "cardNumber", "n", "validUntil", "2099-01-01", "status", "active"))
+}
+
+func TestOmittedFieldIsNotFilledByName(t *testing.T) {
+	s, title := store(t), unique("t")
+	cataloged := event("library.title.title-cataloged", "/title/"+title, esdm.NewObject("id", title, "title", "T", "authors", "A", "isbn", "978",
+		"genre", "novel", "year", esdm.Number(2000), "subjects", []any{}, "branch", "Olda", "lat", esdm.Number(51), "lng", esdm.Number(7.8),
+		"inventoryNumber", "n1", "shelfMark", "s1"))
+	if lane := policies.KeyStockFirstCopy(cataloged); lane == nil || *lane != "/title/"+title {
+		t.Fatalf("lane %v", lane)
+	}
+	if err := policies.OnStockFirstCopy(context.Background(), s, cataloged); err != nil {
+		t.Fatal(err)
+	}
+	var added []stored
+	for _, e := range under(t, "/copy") {
+		if e.Causation == "policy_stock_first_copy_1:"+cataloged.ID+":0" {
+			added = append(added, e)
+		}
+	}
+	if len(added) != 1 {
+		t.Fatalf("copy-added: %v", added)
+	}
+	id, _ := added[0].Payload["id"].(string)
+	_, isbn := added[0].Payload["isbn"]
+	got := fmt.Sprint(added[0].Type, " ", added[0].Subject == "/copy/"+id, " ", added[0].Payload["titleId"] == title, " ", len(id) == 36 && id[14] == '5', " ", isbn)
+	if got != "library.copy.copy-added true true true false" {
+		t.Errorf("type, subject of its id, titleId, minted v5 id, isbn: %s (%v)", got, added[0])
+	}
+}
+
+func TestDefaultMappingChangesNothing(t *testing.T) {
+	s, fine := store(t), unique("f")
+	reader(t, s, fine)
+	charged := event("library.fine.fine-charged", "/fine/"+fine, esdm.NewObject("id", fine, "loanId", "l1", "readerId", "r1", "amount", esdm.Number(200), "status", "open"))
+	if lane := policies.KeyBlockOnFee(charged); lane == nil || *lane != "/reader/"+fine {
+		t.Fatalf("lane %v", lane)
+	}
+	if err := policies.OnBlockOnFee(context.Background(), s, charged); err != nil {
+		t.Fatal(err)
+	}
+	events := under(t, "/reader/"+fine)
+	last := events[len(events)-1]
+	if got := fmt.Sprint(last.Type, " ", last.Payload["id"] == fine, " ", last.Payload["reason"]); got != "library.reader.reader-blocked true unpaid fee" {
+		t.Errorf("blocked: %s", got)
+	}
+}
+
+func TestMappedIdentityIsTheTarget(t *testing.T) {
+	s, r := store(t), unique("r")
+	reader(t, s, r)
+	for _, f := range []string{unique("f"), unique("f")} {
+		charged := event("library.fine.fine-charged", "/fine/"+f, esdm.NewObject("id", f, "loanId", "l1", "readerId", r, "amount", esdm.Number(200), "status", "open"))
+		if lane := policies.KeyBlockOnFee(charged); lane == nil || *lane != "/reader/"+r {
+			t.Fatalf("lane %v", lane)
+		}
+		if err := policies.OnBlockOnFee(context.Background(), s, charged); err != nil {
+			t.Fatal(err)
+		}
+		if strayed := under(t, "/reader/"+f); len(strayed) != 0 {
+			t.Errorf("a command went to the fine: %v", strayed)
+		}
+	}
+	var blocked []string
+	for _, e := range under(t, "/reader/"+r) {
+		if strings.HasSuffix(e.Type, ".reader-blocked") {
+			blocked = append(blocked, fmt.Sprint(e.Subject == "/reader/"+r, " ", e.Payload["reason"]))
+		}
+	}
+	if fmt.Sprint(blocked) != "[true unpaid fee]" {
+		t.Errorf("blocked: %v", blocked)
+	}
+}
