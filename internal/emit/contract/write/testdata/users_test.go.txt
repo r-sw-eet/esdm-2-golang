@@ -1,0 +1,193 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+
+	"__MODULE__/esdm"
+	"__MODULE__/identity"
+)
+
+func cwRegistered(t *testing.T, db *mongo.Database, key string, n int64, email string) {
+	t.Helper()
+	event := cwEvent(n, "accounts.user.registered", "/user/"+key, fmt.Sprintf(`{"id":%q,"email":%q,"name":"Uwe","status":"active"}`, key, email))
+	if err := identity.ProjectUsers(context.Background(), db, event); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func cwRemoved(t *testing.T, db *mongo.Database, key string, n int64) {
+	t.Helper()
+	event := cwEvent(n, "accounts.user.removed", "/user/"+key, fmt.Sprintf(`{"id":%q,"email":"one@x","status":"removed"}`, key))
+	if err := identity.ProjectUsers(context.Background(), db, event); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func cwEmail(t *testing.T, db *mongo.Database, key string) string {
+	t.Helper()
+	var row bson.M
+	err := identity.Users.Rows(db).FindOne(context.Background(), bson.D{{Key: "_id", Value: key}}).Decode(&row)
+	if err == mongo.ErrNoDocuments {
+		return "<none>"
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprint(row["email"])
+}
+
+func TestDeletedRowStaysDeleted(t *testing.T) {
+	db := cwApp(t, false).db()
+	cwRegistered(t, db, "u1", 1, "one@x")
+	if got := cwEmail(t, db, "u1"); got != "one@x" {
+		t.Fatalf("after the insert: %s", got)
+	}
+	cwRemoved(t, db, "u1", 2)
+	for i, step := range []func(){func() {}, func() { cwRegistered(t, db, "u1", 1, "one@x") }, func() { cwRemoved(t, db, "u1", 2) }} {
+		step()
+		if got := cwEmail(t, db, "u1"); got != "<none>" {
+			t.Errorf("step %d: the row is there with %s", i, got)
+		}
+	}
+	names, err := db.ListCollectionNames(context.Background(), bson.D{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kept []bson.M
+	for _, name := range names {
+		kept = append(kept, cwRows(t, db, name)...)
+	}
+	if len(kept) != 1 {
+		t.Fatalf("kept %v", kept)
+	}
+	memory := kept[0]
+	at, err := time.Parse(time.RFC3339, fmt.Sprint(memory["at"]))
+	if err != nil || time.Since(at).Abs() > time.Minute {
+		t.Errorf("at %v", memory["at"])
+	}
+	delete(memory, "at")
+	if position, _ := memory["position"].(int64); len(memory) != 2 || memory["_id"] != "u1" || position != 2 {
+		t.Errorf("memory %v", memory)
+	}
+}
+
+func TestNewerInsertWritesAgain(t *testing.T) {
+	db := cwApp(t, false).db()
+	cwRegistered(t, db, "u1", 1, "one@x")
+	cwRemoved(t, db, "u1", 2)
+	cwRegistered(t, db, "u1", 1, "one@x")
+	cwRemoved(t, db, "u1", 2)
+	cwRegistered(t, db, "u1", 3, "three@x")
+	if got := cwEmail(t, db, "u1"); got != "three@x" {
+		t.Errorf("after position 3: %s", got)
+	}
+	cwRegistered(t, db, "u1", 1, "one@x")
+	if got := cwEmail(t, db, "u1"); got != "three@x" {
+		t.Errorf("after position 1 again: %s", got)
+	}
+}
+
+var cwWrites = []string{"insert", "update", "delete", "findAndModify"}
+
+func TestRacingDeleteWins(t *testing.T) {
+	db := cwApp(t, false).db()
+	// The write calls of an insert nobody races.
+	var writes []string
+	plain := cwWatched(t, func(command string) {
+		if slices.Contains(cwWrites, command) {
+			writes = append(writes, command)
+		}
+	})
+	cwRegistered(t, plain, "plain", 1, "one@x")
+	if len(writes) == 0 {
+		t.Fatal("the insert wrote nothing")
+	}
+	for at := range writes {
+		key := fmt.Sprintf("u%d", at+1)
+		n, raced := 0, false
+		watched := cwWatched(t, func(command string) {
+			if !slices.Contains(cwWrites, command) || raced {
+				return
+			}
+			if n == at {
+				raced = true
+				cwRemoved(t, db, key, 2)
+			}
+			n++
+		})
+		cwRegistered(t, watched, key, 1, "one@x")
+		if !raced {
+			t.Fatalf("write %d of %v never came", at, writes)
+		}
+		if got := cwEmail(t, db, key); got != "<none>" {
+			t.Errorf("delete before write %d (%s): the row is there with %s", at, writes[at], got)
+		}
+	}
+	t.Logf("raced before each of %s", strings.Join(writes, ", "))
+}
+
+func TestRedeliveredInsertRemovesALeftoverRow(t *testing.T) {
+	db := cwApp(t, false).db()
+	cwRemoved(t, db, "u1", 2)
+	// A worker ended between its write of the insert and its second look at the deletes.
+	row := bson.D{{Key: "_id", Value: "u1"}, {Key: "id", Value: "u1"}, {Key: "email", Value: "one@x"}, {Key: "name", Value: "Uwe"}, {Key: "_position", Value: int64(1)}}
+	if _, err := identity.Users.Rows(db).InsertOne(context.Background(), row); err != nil {
+		t.Fatal(err)
+	}
+	cwRegistered(t, db, "u1", 1, "one@x")
+	if got := cwEmail(t, db, "u1"); got != "<none>" {
+		t.Errorf("the row is there with %s", got)
+	}
+}
+
+func TestOldDeletesAreForgotten(t *testing.T) {
+	a := cwApp(t, true)
+	ctx := context.Background()
+	for n := range 3 {
+		if err := a.store.Append(ctx, "/row/1", []esdm.Written{{Type: "test.row.a", Payload: esdm.NewObject("n", esdm.Number(int64(n)))}}, nil, "c", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	head, err := a.store.Head(ctx)
+	if err != nil || head == nil {
+		t.Fatal(head, err)
+	}
+	done := *head
+	if _, err := a.db().Collection(esdm.Subscriptions).UpdateOne(ctx, bson.D{{Key: "_id", Value: "users_1"}}, bson.D{{Key: "$set", Value: bson.D{{Key: "position", Value: done}}}}); err != nil {
+		t.Fatal(err)
+	}
+	ago := func(d time.Duration) string { return esdm.ISO(time.Now().Add(-d)) }
+	day := 24 * time.Hour
+	deletes := identity.Users.Deleted(a.db())
+	kept := []any{
+		bson.D{{Key: "_id", Value: "old"}, {Key: "position", Value: done - 1}, {Key: "at", Value: ago(day + time.Minute)}},
+		bson.D{{Key: "_id", Value: "young"}, {Key: "position", Value: done - 1}, {Key: "at", Value: ago(day - 10*time.Minute)}},
+		bson.D{{Key: "_id", Value: "ahead"}, {Key: "position", Value: done + 100}, {Key: "at", Value: ago(day + time.Minute)}},
+	}
+	if _, err := deletes.InsertMany(ctx, kept); err != nil {
+		t.Fatal(err)
+	}
+	tasks, refused := worker(ctx, a)
+	if refused != nil {
+		t.Fatal(refused.message)
+	}
+	for _, task := range tasks {
+		go task()
+	}
+	defer a.registry.Stopping().End()
+	cwEventually(t, "two deletes are left", func() bool {
+		n, err := deletes.CountDocuments(ctx, bson.D{})
+		return err == nil && n == 2
+	})
+	if n, _ := deletes.CountDocuments(ctx, bson.D{{Key: "_id", Value: "old"}}); n != 0 {
+		t.Error("the old delete is still there")
+	}
+}

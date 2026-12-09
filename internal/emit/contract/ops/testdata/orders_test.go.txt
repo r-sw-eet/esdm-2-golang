@@ -1,0 +1,50 @@
+package main
+
+import (
+	"context"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"__MODULE__/esdm"
+)
+
+// A command of the orders app that lost its race decides again on what the rival stored.
+
+func TestLostRaceDecidesAgain(t *testing.T) {
+	x := ready(t)
+	placed := x.post("/orders/place-order", map[string]any{"customerName": "C", "total": 5})
+	id, _ := placed.json()["id"].(string)
+	if placed.status != 200 || id == "" {
+		t.Fatalf("place-order: %s", placed)
+	}
+	if paid := x.post("/orders/pay-order", map[string]any{"id": id, "paidAmount": 5}); paid.status != 200 {
+		t.Fatalf("pay-order: %s", paid)
+	}
+	var rivalled atomic.Bool
+	esdm.SetAppendBegins(func(subject string) {
+		if rivalled.Swap(true) {
+			return
+		}
+		rival := []esdm.Written{{Type: "orders.order.order-shipped", Payload: esdm.WithDefaults("orders.order.order-shipped", value(t, map[string]any{"id": id, "status": "shipped"}))}}
+		if err := x.a.store.Append(context.Background(), subject, rival, nil, "rival", nil); err != nil {
+			t.Error(err)
+		}
+	})
+	t.Cleanup(func() { esdm.SetAppendBegins(nil) })
+	answer := x.post("/orders/ship-order", map[string]any{"id": id})
+	if answer.status != 409 || answer.errorCode() != "ILLEGAL_TRANSITION" || answer.json()["message"] != `ship-order is not allowed while "shipped"` {
+		t.Fatalf("ship-order: %s", answer)
+	}
+	var shipped []string
+	for _, e := range x.events() {
+		if strings.HasSuffix(e.Type, "order-shipped") {
+			data, _ := esdm.ParseJSON(e.Data)
+			meta, _ := data.(*esdm.Object).At("nimbusMeta").(*esdm.Object)
+			shipped = append(shipped, meta.At("correlationid").(string))
+		}
+	}
+	if len(shipped) != 1 || shipped[0] != "rival" {
+		t.Fatalf("shipped by %v", shipped)
+	}
+}

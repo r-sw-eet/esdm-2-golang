@@ -1,0 +1,13 @@
+package main
+
+import (
+	"context"
+
+	"go.mongodb.org/mongo-driver/v2/event"
+)
+
+type cwMonitor struct{ tell func(command string) }
+
+func (m *cwMonitor) events() *event.CommandMonitor {
+	return &event.CommandMonitor{Started: func(_ context.Context, e *event.CommandStartedEvent) { m.tell(e.CommandName) }}
+}

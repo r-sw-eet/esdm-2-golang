@@ -1,0 +1,259 @@
+package main
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+
+	"__MODULE__/esdm"
+	"__MODULE__/listing"
+)
+
+// Bodies, ids and correlation headers of requests, sent over a real connection to the routes of the api.
+
+const (
+	listPath = "/listing/list-company"
+	hookPath = "/hooks/psp/payment-settled"
+	mib      = 1_048_576
+)
+
+func firm(id string) map[string]any {
+	return map[string]any{"id": id, "name": "Firma", "email": "a@example.org"}
+}
+
+func firmBytes(id string) []byte {
+	text, _ := json.Marshal(firm(id))
+	return text
+}
+
+// served is the router of the app behind a real server.
+func (x *kitApp) served() string {
+	server := httptest.NewServer(router(x.a))
+	x.t.Cleanup(server.Close)
+	return server.URL
+}
+
+// sendBody posts the body; nil length sends it in parts without a Content-Length.
+func sendBody(t *testing.T, url, path string, body []byte, chunked bool, headers ...string) answer {
+	t.Helper()
+	var reader io.Reader = bytes.NewReader(body)
+	if chunked {
+		reader = io.MultiReader(bytes.NewReader(body))
+	}
+	request, err := http.NewRequest(http.MethodPost, url+path, reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chunked {
+		request.ContentLength = -1
+	}
+	request.Header.Set("Content-Type", "application/json")
+	for i := 0; i+1 < len(headers); i += 2 {
+		request.Header.Set(headers[i], headers[i+1])
+	}
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	text, _ := io.ReadAll(response.Body)
+	return answer{status: response.StatusCode, header: response.Header, body: text}
+}
+
+func envelope(r answer) string {
+	var body any
+	_ = json.Unmarshal(r.body, &body)
+	text, _ := json.Marshal(body)
+	return fmt.Sprintf("%d %s", r.status, text)
+}
+
+func refusalOf(status int, err, message, code string) string {
+	text, _ := json.Marshal(map[string]any{"error": err, "message": message, "details": map[string]any{"errorCode": code}})
+	return fmt.Sprintf("%d %s", status, text)
+}
+
+func (x *kitApp) payloads() []*esdm.Object {
+	var out []*esdm.Object
+	for _, e := range x.events() {
+		object, _ := e.Payload().(*esdm.Object)
+		out = append(out, object)
+	}
+	return out
+}
+
+func TestBodyAboveTheLimitIs413(t *testing.T) {
+	x := ready(t)
+	url := x.served()
+	filled := func(id string, size int) []byte {
+		body := firmBytes(id)
+		return append(body, bytes.Repeat([]byte(" "), size-len(body))...)
+	}
+	if a, b := sendBody(t, url, listPath, filled("a", mib), false), sendBody(t, url, listPath, filled("b", mib), true); a.status != 200 || b.status != 200 {
+		t.Fatalf("at the limit: %s, %s", a, b)
+	}
+	tooLarge := refusalOf(413, "BODY_TOO_LARGE", "The request body has more than 1048576 bytes", "BODY_TOO_LARGE")
+	for n, refused := range []answer{
+		sendBody(t, url, listPath, filled("c", mib+1), false),
+		sendBody(t, url, listPath, filled("d", mib+1), true),
+		sendBody(t, url, listPath, filled("e", 17*mib), false),
+		// Before the signature is looked at.
+		sendBody(t, url, hookPath, filled("f", mib+1), false),
+	} {
+		if got := envelope(refused); got != tooLarge {
+			t.Fatalf("%d: %s", n, got)
+		}
+	}
+	health := x.get("/health").json()["status"].(map[string]any)
+	if health["httpApi"] != "OK" {
+		t.Fatalf("health %v", health)
+	}
+	var ids []any
+	for _, payload := range x.payloads() {
+		ids = append(ids, payload.At("id"))
+	}
+	if fmt.Sprint(ids) != "[a b]" {
+		t.Fatalf("stored %v", ids)
+	}
+}
+
+func TestBodyThatIsNoUtf8Is400(t *testing.T) {
+	x := ready(t)
+	url := x.served()
+	around := func(raw []byte) []byte {
+		return slices.Concat([]byte(`{"id":"a","name":"`), raw, []byte(`","email":"a@example.org"}`))
+	}
+	want := refusalOf(400, "INVALID_INPUT", "The request body is not valid JSON", "INVALID_BODY")
+	for _, raw := range [][]byte{{0xff}, {0xc3}, {0xc0, 0xaf}, {0xed, 0xa0, 0x80}, {0xf4, 0x90, 0x80, 0x80}} {
+		if got := envelope(sendBody(t, url, listPath, around(raw), false)); got != want {
+			t.Fatalf("% x: %s", raw, got)
+		}
+	}
+	if taken := sendBody(t, url, listPath, around([]byte{0xc3, 0xa4}), false); taken.status != 200 {
+		t.Fatalf("ä: %s", taken)
+	}
+	var names []any
+	for _, payload := range x.payloads() {
+		names = append(names, payload.At("name"))
+	}
+	if fmt.Sprint(names) != "[ä]" {
+		t.Fatalf("stored %v", names)
+	}
+}
+
+func packed(t *testing.T, raw []byte) []byte {
+	var out bytes.Buffer
+	writer := gzip.NewWriter(&out)
+	if _, err := writer.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return out.Bytes()
+}
+
+func signedBy(secret string, raw []byte) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(raw)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func TestMarkedOrEncodedBodyIs400(t *testing.T) {
+	const secret = "a-secret-of-the-test"
+	t.Setenv("PSP_WEBHOOK_SECRET", secret)
+	x := ready(t)
+	url := x.served()
+	plain := firmBytes("a")
+	marked := slices.Concat([]byte{0xef, 0xbb, 0xbf}, plain)
+	small := packed(t, plain)
+	answers := []answer{
+		sendBody(t, url, listPath, marked, false),
+		sendBody(t, url, listPath, small, false, "Content-Encoding", "gzip"),
+		sendBody(t, url, listPath, plain, false, "Content-Encoding", "gzip"),
+		sendBody(t, url, listPath, packed(t, slices.Concat(plain, bytes.Repeat([]byte(" "), 50*mib))), false, "Content-Encoding", "gzip"),
+		sendBody(t, url, hookPath, marked, false, "X-Signature", signedBy(secret, marked)),
+		sendBody(t, url, hookPath, small, false, "Content-Encoding", "gzip", "X-Signature", signedBy(secret, small)),
+	}
+	for n, refused := range answers {
+		if refused.status != 400 || refused.errorCode() != "INVALID_BODY" {
+			t.Fatalf("%d: %s", n, refused)
+		}
+	}
+	if taken := sendBody(t, url, listPath, plain, false, "Content-Encoding", "identity"); taken.status != 200 {
+		t.Fatalf("identity: %s", taken)
+	}
+	if stored := len(x.events()); stored != 1 {
+		t.Fatalf("%d stored", stored)
+	}
+}
+
+func TestIdHasAMaximum(t *testing.T) {
+	x := ready(t)
+	if taken := x.post(listPath, firm(strings.Repeat("b", 200))); taken.status != 200 {
+		t.Fatalf("200 letters: %s", taken)
+	}
+	for _, c := range [][2]string{{"a", "The id may have at most 200 characters"}, {"/", "The id may only hold ASCII letters, digits, underscore and hyphen"}} {
+		if got := envelope(x.post(listPath, firm(strings.Repeat(c[0], 201)))); got != refusalOf(400, "INVALID_INPUT", c[1], "INVALID_ID") {
+			t.Fatalf("201 of %q: %s", c[0], got)
+		}
+	}
+	// A reaction passes on an id from before the limit.
+	causation := "policy:1:0"
+	if _, refused := listing.RunListCompany(context.Background(), x.a.store, value(t, firm(strings.Repeat("c", 300))), "c", &causation); refused != nil {
+		t.Fatal(refused)
+	}
+	var lengths []int
+	for _, payload := range x.payloads() {
+		lengths = append(lengths, len(payload.At("id").(string)))
+	}
+	if !slices.Equal(lengths, []int{200, 300}) {
+		t.Fatalf("stored ids of %v letters", lengths)
+	}
+}
+
+var ulid = regexp.MustCompile(`^[0-9A-HJKMNP-TV-Z]{26}$`)
+
+func TestCorrelationHeaderCountsWhenItIsPlain(t *testing.T) {
+	x := ready(t)
+	url := x.served()
+	most, more := strings.Repeat("c", 200), strings.Repeat("c", 201)
+	cases := []struct {
+		headers []string
+		want    string
+	}{
+		{[]string{"X-Correlation-Id", most}, most},
+		{[]string{"X-Correlation-Id", more}, ""},
+		{[]string{"X-Correlation-Id", "", "X-Request-Id", "second"}, "second"},
+		{[]string{"X-Correlation-Id", "two words", "Request-Id", "third"}, "third"},
+		{[]string{"X-Correlation-Id", "café"}, ""},
+		{nil, ""},
+	}
+	for n, c := range cases {
+		taken := sendBody(t, url, listPath, firmBytes(fmt.Sprintf("id%d", n)), false, c.headers...)
+		if taken.status != 200 {
+			t.Fatalf("%d: %s", n, taken)
+		}
+		given := taken.header.Get("X-Correlation-Id")
+		events := x.events()
+		data, _ := esdm.ParseJSON(events[len(events)-1].Data)
+		meta, _ := data.(*esdm.Object).At("nimbusMeta").(*esdm.Object)
+		if stored := meta.At("correlationid"); stored != given {
+			t.Fatalf("%d: answered %q, stored %v", n, given, stored)
+		}
+		if c.want != "" && given != c.want || c.want == "" && !ulid.MatchString(given) {
+			t.Fatalf("%d: %q", n, given)
+		}
+	}
+}

@@ -1,0 +1,1128 @@
+package process
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"slices"
+	"sort"
+	"sync"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+
+	"__MODULE__/esdm"
+)
+
+// M11 `process` (proposal 0006): instance records in the read store, one lane per instance, the timer tick, the outbox,
+// and the durable halt with its inbox (1002 sections 2 and 12).
+
+const (
+	// Tick is the poll behind the exact-due wake: other workers' writes, commands under their pause, repaired inboxes.
+	Tick = 250 * time.Millisecond
+	// MaxWake is the longest sleep of the timer loop before it reads the next due time again.
+	MaxWake = time.Hour
+	// MaxDispatches is how many commands are in flight at once across every instance, so a burst of due timers cannot
+	// flood the write side.
+	MaxDispatches = 8
+	// CommitRaces is how many guard misses one event step may have before it fails as transient: a lost race is
+	// retried, never counted.
+	CommitRaces = 16
+	// TickPage is how many instances of one kind of work wait for their turn at once; the next tick goes on behind them.
+	TickPage = 1000
+	// inboxPage is how many parked events are applied in one go before the instance lets other work in between.
+	inboxPage = 100
+)
+
+// Process is the generated part of one process manager: its rules, and the commands it sends.
+type Process interface {
+	Manager
+	// Dispatch sends one command; id is its deterministic id, which the write side records as the cause.
+	Dispatch(ctx context.Context, command, id string, data *esdm.Object) error
+}
+
+// Paced is a pause as it is; a test makes it short.
+var Paced = func(wait time.Duration) time.Duration { return wait }
+
+// dispatches are the send slots of this worker, one set for all its process managers.
+var dispatches = make(chan struct{}, MaxDispatches)
+
+// Work is what the tick hands to an instance's lane.
+type Work int
+
+const (
+	Timers Work = iota
+	Send
+	Inbox
+)
+
+func (w Work) String() string {
+	return [...]string{"timers", "send", "inbox"}[w]
+}
+
+// resend is when a command that stays in the outbox is sent again; pacing only, its failures count in the record.
+type resend struct {
+	attempts  int
+	notBefore time.Time
+}
+
+// mark is a moment and the newest event of the log at it: once the feed is past that event, what was due then may fire.
+type mark struct {
+	time   string
+	newest int64
+}
+
+// Engine is the engine of one process manager on this worker.
+type Engine struct {
+	registry *esdm.Registry
+	store    *esdm.Store
+	process  Process
+	id       string
+	// lanes are one step at a time per instance: its events, timers and sends never interleave.
+	lanes   *esdm.Lanes
+	mu      sync.Mutex
+	queued  map[Work]map[string]bool
+	resends map[string]*resend
+	// What the tick knows about the log: the mark, the time up to which timers may fire, and failed reads of the newest
+	// event with when the next one may follow.
+	mark         *mark
+	free         *string
+	headFailures int
+	notBefore    time.Time
+	// rearm wakes the clock: a commit may bring the earliest due time forward.
+	rearm chan struct{}
+}
+
+// NewEngine is the engine of a process manager on the read store of the registry.
+func NewEngine(registry *esdm.Registry, store *esdm.Store, process Process) *Engine {
+	return &Engine{registry: registry, store: store, process: process, id: esdm.ProcessID(process.Name()), lanes: &esdm.Lanes{},
+		queued: map[Work]map[string]bool{}, resends: map[string]*resend{}, rearm: make(chan struct{}, 1)}
+}
+
+// Rows is the instance collection.
+func (e *Engine) Rows() *mongo.Collection {
+	return e.registry.DB().Collection(esdm.Instances(e.process.Name()))
+}
+
+func (e *Engine) inbox() *mongo.Collection {
+	return e.registry.DB().Collection(esdm.InstanceInbox(e.process.Name()))
+}
+
+func (e *Engine) read(key string) (bson.D, error) {
+	ctx, cancel := esdm.Answered(context.Background())
+	defer cancel()
+	var doc bson.D
+	err := e.Rows().FindOne(ctx, bson.D{{Key: "_id", Value: key}}).Decode(&doc)
+	if esdm.NoDocument(err) {
+		return nil, nil
+	}
+	return doc, err
+}
+
+// stored is a record as an instance; a record nobody can read is a failure that counts.
+func (e *Engine) stored(doc bson.D) (*Instance, error) {
+	record, _ := esdm.FromBSON(doc).(*esdm.Object)
+	instance, err := Stored(e.process, record)
+	if err != nil {
+		return nil, esdm.FatalFailure("the stored instance cannot be read: " + err.Error())
+	}
+	return instance, nil
+}
+
+// fresh are the fields a new record gets when its first write is not a step.
+func (e *Engine) fresh(key string, without ...string) bson.D {
+	record := Record(Fresh(e.process, key))
+	record.Set("outbox", []any{})
+	record.Set("halted", nil)
+	record.Delete("_id")
+	for _, field := range without {
+		record.Delete(field)
+	}
+	return esdm.Doc(record)
+}
+
+func isParked(doc bson.D) bool {
+	return esdm.Field(doc, "parked") == true
+}
+
+// Run runs a process manager for as long as the worker runs: its feed, its timers, outboxes and inboxes.
+func Run(registry *esdm.Registry, store *esdm.Store, process Process) {
+	e := NewEngine(registry, store, process)
+	fed := make(chan struct{})
+	go func() {
+		defer close(fed)
+		esdm.RunSubscription(registry, e.id, e.lanes, &manager{e})
+	}()
+	e.clock(fed)
+	// Only a stop waits for what still runs, up to the deadline of the app.
+	for registry.Stopping().IsEnded() && e.IsBusy() {
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// Handle is M11 `handle`: one feed event in the lane of its instance, applied or parked behind a halt.
+func (e *Engine) Handle(event FeedEvent) error {
+	key, ok := Key(e.process, event.Type, event.Data)
+	if !ok {
+		return nil
+	}
+	found, err := e.read(key)
+	if err != nil {
+		return err
+	}
+	if found != nil && (esdm.IsInstanceHalted(found) || isParked(found)) {
+		return e.Park(key, event)
+	}
+	owes, err := e.apply(key, event, found, true)
+	if err != nil {
+		return err
+	}
+	if owes {
+		e.queue(Send, key)
+	}
+	return nil
+}
+
+// stepped is what one try of an event step came to.
+type stepped struct {
+	raced, owes bool
+	failing     string
+}
+
+// apply applies one event; a failure not known to be transient counts on the instance, and the third halts it. True
+// when the instance owes a command afterwards.
+func (e *Engine) apply(key string, event FeedEvent, found bson.D, given bool) (bool, error) {
+	step := EventStep(event.ID)
+	for races := 0; ; {
+		try := func() (stepped, error) {
+			doc := found
+			if !given {
+				var err error
+				if doc, err = e.read(key); err != nil {
+					return stepped{}, err
+				}
+			}
+			given = false
+			// Halted since the caller looked: the event waits in the inbox like every later one.
+			if doc != nil && esdm.IsInstanceHalted(doc) {
+				return stepped{}, e.Park(key, event)
+			}
+			var instance *Instance
+			if doc != nil {
+				var err error
+				if instance, err = e.stored(doc); err != nil {
+					return stepped{}, err
+				}
+			}
+			var failing string
+			owed := false
+			if instance != nil {
+				failing, owed = instance.FailingStep, len(instance.Outbox) > 0
+			}
+			next, err := guarded(func() (*Step, error) { return OnEvent(e.process, instance, event) })
+			if err != nil {
+				return stepped{}, err
+			}
+			if next == nil {
+				return stepped{failing: failing}, nil
+			}
+			applied, err := e.commit(next, EventGuard(event.Position))
+			return stepped{raced: !applied, owes: owed || len(next.Commands) > 0, failing: failing}, err
+		}
+		done, err := try()
+		switch {
+		case err != nil:
+			named := esdm.NewObject("id", event.ID, "type", event.Type)
+			failures, halted, err := e.failed(key, step, named, esdm.Classify(err), &event)
+			if err != nil {
+				return false, err
+			}
+			if halted {
+				return false, nil
+			}
+			esdm.Pause(esdm.Delay(failures))
+		case done.raced:
+			if races++; races >= CommitRaces {
+				return false, esdm.TransientFailure(fmt.Sprintf("instance %s lost %d commit races in a row on %s", key, CommitRaces, event.ID))
+			}
+		default:
+			if done.failing == step {
+				if err := e.forgive(key, step); err != nil {
+					return false, err
+				}
+			}
+			return done.owes, nil
+		}
+	}
+}
+
+// commit writes one step and wakes the clock; false when the guard missed and nothing was written.
+func (e *Engine) commit(step *Step, guard Guard) (bool, error) {
+	applied, err := Commit(e.Rows(), step, guard)
+	if err != nil || !applied {
+		return false, err
+	}
+	for _, warning := range step.Warnings {
+		slog.Warn(warning, "process", e.process.Name(), "instance", step.Instance.Key)
+	}
+	select {
+	case e.rearm <- struct{}{}:
+	default:
+	}
+	return true, nil
+}
+
+// filterOf is a guard's filter as the read store reads it.
+func filterOf(conditions []Condition) bson.D {
+	out := bson.D{}
+	for _, c := range conditions {
+		if c.Any != nil {
+			var any bson.A
+			for _, alternative := range c.Any {
+				any = append(any, filterOf([]Condition{alternative}))
+			}
+			out = append(out, bson.E{Key: "$or", Value: any})
+			continue
+		}
+		var test bson.D
+		switch c.Op {
+		case In:
+			test = bson.D{{Key: "$in", Value: bson.A(c.Values)}}
+		case Less:
+			test = bson.D{{Key: "$lt", Value: c.Values[0]}}
+		case NotEqual:
+			test = bson.D{{Key: "$ne", Value: c.Values[0]}}
+		}
+		out = append(out, bson.E{Key: c.Field, Value: test})
+	}
+	return out
+}
+
+// Commit is M11 `commit` (0006 section 5): one step in one guarded update. It sets what a step owns and only adds to
+// the outbox, so no lane drops what another one wrote. False on a guard miss: the caller reads again.
+func Commit(rows *mongo.Collection, step *Step, guard Guard) (bool, error) {
+	record := Record(step.Instance)
+	record.Delete("_id")
+	// A timer applies no event: a record of an older release without a position keeps having none.
+	if guard.IsTimer() {
+		record.Delete("position")
+	}
+	filter := append(bson.D{{Key: "_id", Value: step.Instance.Key}}, filterOf(guard.Filter())...)
+	update := bson.D{{Key: "$set", Value: esdm.Doc(record)}}
+	if len(step.Commands) > 0 {
+		update = append(update, bson.E{Key: "$push", Value: bson.D{{Key: "outbox", Value: bson.D{{Key: "$each", Value: esdm.ToBSON(Commands(step.Commands))}}}}})
+	}
+	if guard.Upsert() {
+		fresh := bson.D{{Key: "halted", Value: nil}}
+		if len(step.Commands) == 0 {
+			fresh = append(fresh, bson.E{Key: "outbox", Value: bson.A{}})
+		}
+		update = append(update, bson.E{Key: "$setOnInsert", Value: fresh})
+	}
+	ctx, cancel := esdm.Answered(context.Background())
+	defer cancel()
+	result, err := rows.UpdateOne(ctx, filter, update, options.UpdateOne().SetUpsert(guard.Upsert()))
+	switch {
+	case esdm.DuplicateKey(err):
+		return false, nil
+	case err != nil:
+		return false, err
+	}
+	return result.MatchedCount > 0 || result.UpsertedID != nil, nil
+}
+
+// failed counts a failed step and halts the instance at the third one. A transient failure is the caller's to try
+// again; when the store refuses the count too, the failure leaves the instance.
+func (e *Engine) failed(key, step string, named any, failure *esdm.Failure, event *FeedEvent) (int, bool, error) {
+	if failure.IsTransient() {
+		return 0, false, failure
+	}
+	failures, halted, err := func() (int, bool, error) {
+		failures, err := e.strikeStep(key, step)
+		if err != nil {
+			return 0, false, err
+		}
+		if failures < esdm.DeterministicAttempts {
+			slog.Warn("the step failed", "process", e.process.Name(), "instance", key, "step", step, "error", failure.Message, "failures", failures)
+			return failures, false, nil
+		}
+		if event != nil {
+			if err := e.Park(key, *event); err != nil {
+				return 0, false, err
+			}
+		}
+		return failures, true, e.halt(key, failure.Message, nil, named, failures)
+	}()
+	if err != nil {
+		if unrecorded := esdm.Classify(err); unrecorded.IsTransient() {
+			return 0, false, unrecorded
+		}
+		return 0, false, failure
+	}
+	return failures, halted, nil
+}
+
+// strikeStep counts one failure of a step; a different step starts again at one.
+func (e *Engine) strikeStep(key, step string) (int, error) {
+	ctx, cancel := esdm.Answered(context.Background())
+	var doc bson.D
+	err := e.Rows().FindOne(ctx, bson.D{{Key: "_id", Value: key}},
+		options.FindOne().SetProjection(bson.D{{Key: "failingStep", Value: 1}, {Key: "stepFailures", Value: 1}})).Decode(&doc)
+	cancel()
+	if err != nil && !esdm.NoDocument(err) {
+		return 0, err
+	}
+	before := int64(0)
+	if esdm.Field(doc, "failingStep") == step {
+		before, _ = esdm.Integer(esdm.Field(doc, "stepFailures"))
+	}
+	if err := e.strike(key, bson.D{{Key: "stepFailures", Value: before + 1}, {Key: "failingStep", Value: step}}); err != nil {
+		return 0, err
+	}
+	return int(before + 1), nil
+}
+
+// strike stores a count apart from everything else; a failure on an instance's first event creates its record.
+func (e *Engine) strike(key string, counts bson.D) error {
+	fresh := e.fresh(key)
+	_, err := esdm.ProcessDurably(func(ctx context.Context) (*mongo.UpdateResult, error) {
+		return e.Rows().UpdateOne(ctx, bson.D{{Key: "_id", Value: key}},
+			bson.D{{Key: "$set", Value: counts}, {Key: "$setOnInsert", Value: fresh}}, options.UpdateOne().SetUpsert(true))
+	})
+	return err
+}
+
+// forgive clears the count of a step that went through; a count another step owns stays.
+func (e *Engine) forgive(key, step string) error {
+	ctx, cancel := esdm.Answered(context.Background())
+	defer cancel()
+	_, err := e.Rows().UpdateOne(ctx, bson.D{{Key: "_id", Value: key}, {Key: "failingStep", Value: step}},
+		bson.D{{Key: "$unset", Value: bson.D{{Key: "stepFailures", Value: ""}, {Key: "failingStep", Value: ""}}}})
+	return err
+}
+
+// halt halts one instance, on its own and outside the step that failed.
+func (e *Engine) halt(key, message string, command, event any, attempts int) error {
+	update := bson.D{{Key: "$set", Value: bson.D{{Key: "halted", Value: esdm.HaltRecord(message, command, event, attempts)}}},
+		{Key: "$setOnInsert", Value: e.fresh(key, "halted")}}
+	ctx, cancel := esdm.Answered(context.Background())
+	defer cancel()
+	return esdm.HaltProcess(ctx, e.Rows(), e.id, key, message, update)
+}
+
+// Park is M11 `park`: an event of a halted instance waits in its inbox, in feed order. `parked` stays until the inbox is
+// empty, so a later event needs no second read to know that it waits too.
+func (e *Engine) Park(key string, event FeedEvent) error {
+	ctx, cancel := esdm.Answered(context.Background())
+	defer cancel()
+	entry := bson.D{{Key: "instance", Value: key}, {Key: "position", Value: event.Position}, {Key: "event", Value: feedDoc(event)}}
+	_, err := e.inbox().UpdateOne(ctx, bson.D{{Key: "_id", Value: key + ":" + event.ID}}, bson.D{{Key: "$setOnInsert", Value: entry}},
+		options.UpdateOne().SetUpsert(true))
+	if err != nil {
+		return err
+	}
+	_, err = e.Rows().UpdateOne(ctx, bson.D{{Key: "_id", Value: key}}, bson.D{{Key: "$set", Value: bson.D{{Key: "parked", Value: true}}}})
+	return err
+}
+
+func feedDoc(event FeedEvent) bson.D {
+	return bson.D{{Key: "id", Value: event.ID}, {Key: "position", Value: event.Position}, {Key: "type", Value: event.Type},
+		{Key: "time", Value: event.Time}, {Key: "data", Value: esdm.Doc(event.Data)}}
+}
+
+func feedOf(value any) (FeedEvent, error) {
+	object, ok := esdm.FromBSON(value).(*esdm.Object)
+	id, okID := object.At("id").(string)
+	ty, okType := object.At("type").(string)
+	at, _ := object.At("time").(string)
+	position, okPosition := esdm.Integer(esdm.ToBSON(object.At("position")))
+	data, _ := object.At("data").(*esdm.Object)
+	if !ok || !okID || !okType || !okPosition {
+		return FeedEvent{}, esdm.FatalFailure("a parked event cannot be read: " + esdm.Text(object))
+	}
+	if data == nil {
+		data = esdm.NewObject()
+	}
+	return FeedEvent{ID: id, Position: position, Type: ty, Time: at, Data: data}, nil
+}
+
+// queue gives a piece of work to the instance's lane, unless the same work already waits there. False: no room.
+func (e *Engine) queue(work Work, key string) bool {
+	e.mu.Lock()
+	waiting := e.queued[work]
+	if waiting == nil {
+		waiting = map[string]bool{}
+		e.queued[work] = waiting
+	}
+	if waiting[key] {
+		e.mu.Unlock()
+		return true
+	}
+	if len(waiting) >= TickPage {
+		e.mu.Unlock()
+		return false
+	}
+	waiting[key] = true
+	e.mu.Unlock()
+	step := e.lanes.Queue(key, func() {
+		defer func() {
+			e.mu.Lock()
+			delete(e.queued[work], key)
+			e.mu.Unlock()
+		}()
+		if e.stops() {
+			return
+		}
+		failure := func() (failure *esdm.Failure) {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					failure = esdm.Panicked(recovered)
+				}
+			}()
+			var err error
+			switch work {
+			case Timers:
+				err = e.fireDue(key)
+			case Send:
+				err = e.Dispatch(key)
+			case Inbox:
+				err = e.drain(key)
+			}
+			if err != nil {
+				return esdm.Classify(err)
+			}
+			return nil
+		}()
+		if failure != nil {
+			slog.Error("the work on the instance failed, the next tick tries again", "process", e.process.Name(), "instance", key,
+				"work", work.String(), "error", failure.Message)
+		}
+	})
+	go step()
+	return true
+}
+
+// Dispatch is M11 `dispatch` (section 6): after the commit and in outbox order; a command that has to wait holds back
+// the ones behind it.
+func (e *Engine) Dispatch(key string) error {
+	dispatches <- struct{}{}
+	defer func() { <-dispatches }()
+	doc, err := e.read(key)
+	if err != nil || doc == nil || esdm.IsInstanceHalted(doc) {
+		return err
+	}
+	instance, err := e.stored(doc)
+	if err != nil {
+		_, _, err := e.failed(key, "outbox", nil, esdm.Classify(err), nil)
+		return err
+	}
+	failures := instance.Failures
+	for _, command := range instance.Outbox {
+		if e.waits(command.ID) || e.stops() {
+			return nil
+		}
+		if err := e.send(command); err != nil {
+			failure := esdm.Classify(err)
+			if failure.Kind != esdm.Refusal {
+				return e.unsent(key, command, failure, &failures)
+			}
+			slog.Warn("command refused, and that is its answer", "process", e.process.Name(), "command", command.ID, "error", failure.Message)
+		}
+		e.mu.Lock()
+		delete(e.resends, command.ID)
+		e.mu.Unlock()
+		failures = 0
+		ctx, cancel := esdm.Answered(context.Background())
+		_, err := e.Rows().UpdateOne(ctx, bson.D{{Key: "_id", Value: key}, {Key: "outbox.id", Value: command.ID}},
+			bson.D{{Key: "$pull", Value: bson.D{{Key: "outbox", Value: bson.D{{Key: "id", Value: command.ID}}}}},
+				{Key: "$unset", Value: bson.D{{Key: "failures", Value: ""}}}})
+		cancel()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// send sends one command; a panic fails like an answer that is no refusal.
+func (e *Engine) send(command Outgoing) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = esdm.Panicked(recovered)
+		}
+	}()
+	return e.process.Dispatch(context.Background(), command.Command, command.ID, esdm.Clone(command.Data).(*esdm.Object))
+}
+
+func (e *Engine) waits(command string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	r, ok := e.resends[command]
+	return ok && r.notBefore.After(time.Now())
+}
+
+// unsent is a command that stays in the outbox: an outage or a lost race never counts, the third other failure halts.
+func (e *Engine) unsent(key string, command Outgoing, failure *esdm.Failure, failures *int64) error {
+	e.mu.Lock()
+	r := e.resends[command.ID]
+	if r == nil {
+		r = &resend{}
+		e.resends[command.ID] = r
+	}
+	r.attempts++
+	wait := esdm.Delay(r.attempts)
+	r.notBefore = time.Now().Add(Paced(wait))
+	e.mu.Unlock()
+	slog.Warn("command not sent, it stays in the outbox", "process", e.process.Name(), "command", command.ID,
+		"transient", failure.IsTransient(), "error", failure.Message, "wait", wait)
+	if failure.IsTransient() {
+		return nil
+	}
+	*failures++
+	if err := e.strike(key, bson.D{{Key: "failures", Value: *failures}}); err != nil {
+		return err
+	}
+	if *failures >= esdm.DeterministicAttempts {
+		e.mu.Lock()
+		delete(e.resends, command.ID)
+		e.mu.Unlock()
+		return e.halt(key, failure.Message, esdm.NewObject("id", command.ID, "type", command.Command), nil, esdm.DeterministicAttempts)
+	}
+	return nil
+}
+
+// drain is what follows a repair: what the instance owes goes out first, then the parked events in feed order.
+func (e *Engine) drain(key string) error {
+	doc, err := e.read(key)
+	if err != nil || doc == nil || esdm.IsInstanceHalted(doc) {
+		return err
+	}
+	if outbox, ok := esdm.Field(doc, "outbox").(bson.A); ok && len(outbox) > 0 {
+		return nil
+	}
+	ctx, cancel := esdm.Answered(context.Background())
+	cursor, err := e.inbox().Find(ctx, bson.D{{Key: "instance", Value: key}},
+		options.Find().SetSort(bson.D{{Key: "position", Value: 1}}).SetLimit(inboxPage))
+	var parked []bson.D
+	if err == nil {
+		err = cursor.All(ctx, &parked)
+	}
+	cancel()
+	if err != nil {
+		return err
+	}
+	if len(parked) == 0 {
+		return e.settleInbox(key)
+	}
+	for _, entry := range parked {
+		if e.stops() {
+			return nil
+		}
+		event, err := feedOf(esdm.Field(entry, "event"))
+		if err != nil {
+			return err
+		}
+		owes, err := e.apply(key, event, nil, false)
+		if err != nil {
+			return err
+		}
+		// The event that halted stays parked: a retry tries it again, a skip drops it.
+		if now, err := e.read(key); err != nil || now != nil && esdm.IsInstanceHalted(now) {
+			return err
+		}
+		ctx, cancel := esdm.Answered(context.Background())
+		_, err = e.inbox().DeleteOne(ctx, bson.D{{Key: "_id", Value: esdm.Field(entry, "_id")}})
+		cancel()
+		if err != nil {
+			return err
+		}
+		if owes {
+			e.queue(Send, key)
+			return nil
+		}
+	}
+	return nil
+}
+
+// settleInbox lowers the inbox flag of an empty inbox; an event parked meanwhile raises it again, so the next tick
+// drains it.
+func (e *Engine) settleInbox(key string) error {
+	ctx, cancel := esdm.Answered(context.Background())
+	defer cancel()
+	if _, err := e.Rows().UpdateOne(ctx, bson.D{{Key: "_id", Value: key}}, bson.D{{Key: "$unset", Value: bson.D{{Key: "parked", Value: ""}}}}); err != nil {
+		return err
+	}
+	waiting, err := e.inbox().CountDocuments(ctx, bson.D{{Key: "instance", Value: key}})
+	if err != nil || waiting == 0 {
+		return err
+	}
+	_, err = e.Rows().UpdateOne(ctx, bson.D{{Key: "_id", Value: key}}, bson.D{{Key: "$set", Value: bson.D{{Key: "parked", Value: true}}}})
+	return err
+}
+
+// fireDue is section 7: every due timer of one instance, earliest first, never before its due time.
+func (e *Engine) fireDue(key string) error {
+	doc, err := e.read(key)
+	// A repaired instance has older events in its inbox: they come before its timers.
+	if err != nil || doc == nil || esdm.IsInstanceHalted(doc) || isParked(doc) {
+		return err
+	}
+	e.mu.Lock()
+	free := e.free
+	e.mu.Unlock()
+	if free == nil {
+		return nil
+	}
+	current, err := e.stored(doc)
+	if err != nil {
+		_, _, err := e.failed(key, "timers", nil, esdm.Classify(err), nil)
+		return err
+	}
+	type due struct {
+		name  string
+		timer Timer
+	}
+	var dues []due
+	for name, timer := range current.Timers {
+		if timer.Due <= *free {
+			dues = append(dues, due{name, timer})
+		}
+	}
+	sort.SliceStable(dues, func(i, j int) bool {
+		if dues[i].timer.Due != dues[j].timer.Due {
+			return dues[i].timer.Due < dues[j].timer.Due
+		}
+		return dues[i].name < dues[j].name
+	})
+	for _, d := range dues {
+		if _, clean := e.registry.Progress(e.id); e.stops() || !clean {
+			return nil
+		}
+		step := TimerStep(d.name, d.timer.ArmingID)
+		next, err := guarded(func() (*Step, error) { return OnTimer(e.process, current, d.name, d.timer.ArmingID) })
+		if err != nil {
+			named := esdm.NewObject("id", d.timer.ArmingID, "type", "timer:"+d.name)
+			_, _, err := e.failed(key, step, named, esdm.Classify(err), nil)
+			return err
+		}
+		if next != nil {
+			applied, err := e.commit(next, TimerGuard(current.Position, d.name, d.timer.ArmingID))
+			if err != nil {
+				named := esdm.NewObject("id", d.timer.ArmingID, "type", "timer:"+d.name)
+				_, _, err := e.failed(key, step, named, esdm.Classify(err), nil)
+				return err
+			}
+			// Another worker fired it or moved the instance on: this stale view fires nothing more.
+			if !applied {
+				return nil
+			}
+		}
+		if current.FailingStep == step {
+			if err := e.forgive(key, step); err != nil {
+				return err
+			}
+		}
+		if next == nil {
+			continue
+		}
+		if len(next.Commands) > 0 {
+			e.queue(Send, key)
+		}
+		current = next.Instance
+	}
+	return nil
+}
+
+// stops tells a worker that stops: what runs may finish, and nothing new starts.
+func (e *Engine) stops() bool {
+	return e.registry.Stopping().IsEnded()
+}
+
+func dueBy(at string) bson.D {
+	return bson.D{{Key: "nextDue", Value: bson.D{{Key: "$ne", Value: nil}, {Key: "$lte", Value: at}}},
+		{Key: "halted", Value: esdm.InstanceLive()}, {Key: "parked", Value: bson.D{{Key: "$ne", Value: true}}}}
+}
+
+func before(a, b *int64) bool {
+	switch {
+	case b == nil:
+		return false
+	case a == nil:
+		return true
+	}
+	return *a < *b
+}
+
+// freeUpTo is the time up to which due timers may fire now: every event that was stored then is applied. Nil while
+// nothing is due, the feed does not run, or it still has older events before it.
+func (e *Engine) freeUpTo() (*string, error) {
+	now := esdm.ISO(time.Now())
+	ctx, cancel := esdm.Answered(context.Background())
+	var first bson.D
+	err := e.Rows().FindOne(ctx, dueBy(now), options.FindOne().SetSort(bson.D{{Key: "nextDue", Value: 1}}).
+		SetProjection(bson.D{{Key: "nextDue", Value: 1}})).Decode(&first)
+	cancel()
+	if esdm.NoDocument(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	// Read before the newest event: one that is stored and handled in between would look like a log that went back.
+	reached, running := e.registry.Progress(e.id)
+	if !running {
+		return nil, nil
+	}
+	firstDue, _ := esdm.Field(first, "nextDue").(string)
+	e.mu.Lock()
+	marked := e.mark != nil && firstDue <= e.mark.time
+	waiting := e.notBefore.After(time.Now())
+	e.mu.Unlock()
+	if !marked {
+		if waiting {
+			return nil, nil
+		}
+		ctx, cancel := esdm.Answered(context.Background())
+		newest, err := e.newest(ctx)
+		cancel()
+		e.mu.Lock()
+		if err != nil {
+			e.headFailures++
+			wait := esdm.Delay(e.headFailures)
+			e.notBefore = time.Now().Add(Paced(wait))
+			e.mu.Unlock()
+			slog.Warn("the newest event was not read, no timer fires", "process", e.process.Name(), "error", esdm.Classify(err).Message, "wait", wait)
+			return nil, nil
+		}
+		e.headFailures, e.notBefore = 0, time.Time{}
+		e.mark = nil
+		// Below what the feed has reached: the event store went back to an older state.
+		if newest != nil && !before(newest, reached) {
+			e.mark = &mark{time: now, newest: *newest}
+		}
+		e.mu.Unlock()
+	}
+	reached, running = e.registry.Progress(e.id)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !running || e.mark == nil || before(reached, &e.mark.newest) {
+		return nil, nil
+	}
+	free := e.mark.time
+	e.free, e.mark = &free, nil
+	return &free, nil
+}
+
+// newest is the position of the newest event in the log; a process that knows it better answers itself.
+func (e *Engine) newest(ctx context.Context) (*int64, error) {
+	if log, ok := e.process.(interface {
+		Newest(context.Context) (*int64, error)
+	}); ok {
+		return log.Newest(ctx)
+	}
+	return e.store.Head(ctx)
+}
+
+// Tick is M11 `tick`: hands out the due timers, the owed commands and the repaired inboxes.
+func (e *Engine) Tick() error {
+	free, err := e.freeUpTo()
+	if err != nil {
+		return err
+	}
+	if free != nil {
+		if err := e.handOut(Timers, dueBy(*free), bson.D{{Key: "_id", Value: 1}}); err != nil {
+			return err
+		}
+	}
+	owed := bson.D{{Key: "outbox.id", Value: bson.D{{Key: "$gt", Value: ""}}}, {Key: "halted", Value: esdm.InstanceLive()}}
+	if err := e.handOut(Send, owed, bson.D{{Key: "_id", Value: 1}, {Key: "outbox.id", Value: 1}}); err != nil {
+		return err
+	}
+	parked := bson.D{{Key: "parked", Value: true}, {Key: "halted", Value: esdm.InstanceLive()}}
+	return e.handOut(Inbox, parked, bson.D{{Key: "_id", Value: 1}})
+}
+
+func (e *Engine) handOut(work Work, filter, projection bson.D) error {
+	ctx, cancel := esdm.Answered(context.Background())
+	defer cancel()
+	cursor, err := e.Rows().Find(ctx, filter, options.Find().SetProjection(projection))
+	if err != nil {
+		return err
+	}
+	defer cursor.Close(ctx)
+	for cursor.Next(ctx) {
+		var row bson.D
+		if err := cursor.Decode(&row); err != nil {
+			return err
+		}
+		// Those that wait for their pause are passed over, so they hide nobody.
+		if outbox, ok := esdm.Field(row, "outbox").(bson.A); ok && len(outbox) > 0 {
+			if head, ok := outbox[0].(bson.D); ok {
+				if id, ok := esdm.Field(head, "id").(string); ok && e.waits(id) {
+					continue
+				}
+			}
+		}
+		if key, ok := esdm.Field(row, "_id").(string); ok && !e.queue(work, key) {
+			break
+		}
+	}
+	return cursor.Err()
+}
+
+// clock is the timer loop: a tick every Tick, and at the exact due time of the next timer, read again after every
+// commit. It ends with the feed.
+func (e *Engine) clock(fed <-chan struct{}) {
+	for {
+		last := time.Now()
+		if failure := e.tickGuarded(); failure != nil {
+			slog.Error("the timer tick failed, the next one goes on", "process", e.process.Name(), "error", failure.Message)
+		}
+		for waiting := true; waiting; {
+			poll := max(Tick-time.Since(last), 0)
+			due, err := e.untilDue()
+			if err != nil {
+				slog.Warn("the next timer was not read", "process", e.process.Name(), "error", esdm.Classify(err).Message)
+				due = MaxWake
+			}
+			select {
+			case <-time.After(min(due, poll)):
+				waiting = false
+			case <-e.rearm:
+			case <-fed:
+				return
+			}
+		}
+	}
+}
+
+func (e *Engine) tickGuarded() (failure *esdm.Failure) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			failure = esdm.Panicked(recovered)
+		}
+	}()
+	if err := e.Tick(); err != nil {
+		return esdm.Classify(err)
+	}
+	return nil
+}
+
+// untilDue is how long until the earliest due time that is still ahead; one that is past already is being fired.
+func (e *Engine) untilDue() (time.Duration, error) {
+	now := time.Now()
+	ctx, cancel := esdm.Answered(context.Background())
+	defer cancel()
+	var next bson.D
+	ahead := bson.D{{Key: "nextDue", Value: bson.D{{Key: "$gt", Value: esdm.ISO(now)}}}, {Key: "halted", Value: esdm.InstanceLive()}}
+	err := e.Rows().FindOne(ctx, ahead, options.FindOne().SetSort(bson.D{{Key: "nextDue", Value: 1}}).
+		SetProjection(bson.D{{Key: "nextDue", Value: 1}})).Decode(&next)
+	if esdm.NoDocument(err) {
+		return MaxWake, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	text, _ := esdm.Field(next, "nextDue").(string)
+	due, err := time.Parse(time.RFC3339Nano, text)
+	if err != nil || due.Before(now) {
+		return MaxWake, nil
+	}
+	return min(due.Sub(now), MaxWake), nil
+}
+
+// IsBusy tells whether any instance has work in its lane.
+func (e *Engine) IsBusy() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, waiting := range e.queued {
+		if len(waiting) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// guarded runs a rule; one that panics fails like one that answers an error: it counts on the instance.
+func guarded[T any](step func() (T, error)) (value T, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = esdm.Panicked(recovered)
+		}
+	}()
+	return step()
+}
+
+// manager is the feed of a process manager as a subscription.
+type manager struct{ e *Engine }
+
+func (m *manager) SameStore(ctx context.Context, after *int64, last *esdm.Last) error {
+	return esdm.SameStore(ctx, m.e.store, after, last)
+}
+
+func (m *manager) Settles() time.Duration {
+	return esdm.Settles
+}
+
+func (m *manager) Feed(ctx context.Context, after *int64) (*esdm.Feed, error) {
+	return m.e.store.Observe(ctx, after)
+}
+
+func (m *manager) Key(event esdm.StoredEvent) (*string, error) {
+	key, ok := Key(m.e.process, event.Type, event.PayloadObject())
+	if !ok {
+		if m.e.process.Handles(event.Type) {
+			slog.Warn("the event names no instance in its correlation field and is passed over", "process", m.e.process.Name(),
+				"event", event.ID, "type", event.Type)
+		}
+		return nil, nil
+	}
+	return esdm.Fitting(event, &key)
+}
+
+func (m *manager) Handle(event esdm.StoredEvent) error {
+	position, err := esdm.Position(event.ID)
+	if err != nil {
+		return err
+	}
+	at := event.Time
+	if parsed, err := time.Parse(time.RFC3339Nano, event.Time); err == nil {
+		at = esdm.ISO(parsed)
+	}
+	return m.e.Handle(FeedEvent{ID: event.ID, Position: position, Type: event.Type, Time: at, Data: event.PayloadObject()})
+}
+
+// Prepare carries a manager's records over from older releases and gives the tick its indexes, before its feed starts.
+func Prepare(ctx context.Context, db *mongo.Database, name string) error {
+	old, current := "pm_"+name, esdm.Instances(name)
+	if old != current {
+		names, err := db.ListCollectionNames(ctx, bson.D{})
+		if err != nil {
+			return err
+		}
+		if slices.Contains(names, old) && !slices.Contains(names, current) {
+			rows := db.Collection(old)
+			cursor, err := rows.Aggregate(ctx, mongo.Pipeline{{{Key: "$match", Value: bson.D{}}}, {{Key: "$out", Value: current}}})
+			if err != nil {
+				return err
+			}
+			_ = cursor.Close(ctx)
+			if err := rows.Drop(ctx); err != nil {
+				return err
+			}
+			slog.Info("process instances carried over", "from", old, "to", current)
+		}
+	}
+	rows := db.Collection(current)
+	_, err := rows.Indexes().CreateMany(ctx, []mongo.IndexModel{{Keys: bson.D{{Key: "nextDue", Value: 1}}}, {Keys: bson.D{{Key: "outbox.id", Value: 1}}}})
+	if err != nil {
+		return err
+	}
+	if err := olderShapes(ctx, db, name); err != nil {
+		return err
+	}
+	// The tick selects on `nextDue`, which an older record has not.
+	cursor, err := rows.Find(ctx, bson.D{{Key: "nextDue", Value: bson.D{{Key: "$exists", Value: false}}}})
+	if err != nil {
+		return err
+	}
+	var without []bson.D
+	if err := cursor.All(ctx, &without); err != nil {
+		return err
+	}
+	for _, row := range without {
+		var due any = esdm.ISO(time.Now())
+		// A record nobody can read is taken up at once, and the failure counts on that instance.
+		if timers, err := timersOf(esdm.FromBSON(esdm.Field(row, "timers"))); err == nil {
+			due = nil
+			if next := NextDueOf(timers); next != nil {
+				due = *next
+			}
+		}
+		_, err := rows.UpdateOne(ctx, bson.D{{Key: "_id", Value: esdm.Field(row, "_id")}, {Key: "nextDue", Value: bson.D{{Key: "$exists", Value: false}}}},
+			bson.D{{Key: "$set", Value: bson.D{{Key: "nextDue", Value: due}}}})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// olderShapes: release 0.2 listed the timers with their due times in milliseconds, kept the halt apart from its flag,
+// and stored a parked event without its envelope.
+func olderShapes(ctx context.Context, db *mongo.Database, name string) error {
+	millis := func(value any) (string, bool) {
+		n, ok := esdm.Integer(value)
+		if !ok {
+			return "", false
+		}
+		return esdm.ISO(time.UnixMilli(n)), true
+	}
+	rows := db.Collection(esdm.Instances(name))
+	cursor, err := rows.Find(ctx, bson.D{{Key: "timers", Value: bson.D{{Key: "$type", Value: "array"}}}})
+	if err != nil {
+		return err
+	}
+	var older []bson.D
+	if err := cursor.All(ctx, &older); err != nil {
+		return err
+	}
+	for _, row := range older {
+		timers := bson.D{}
+		var next any
+		list, _ := esdm.Field(row, "timers").(bson.A)
+		for _, item := range list {
+			t, _ := item.(bson.D)
+			name, okName := esdm.Field(t, "name").(string)
+			arming, okArming := esdm.Field(t, "arming").(string)
+			due, okDue := millis(esdm.Field(t, "due"))
+			if !okName || !okArming || !okDue {
+				continue
+			}
+			timers = append(timers, bson.E{Key: name, Value: bson.D{{Key: "armingId", Value: arming}, {Key: "due", Value: due}}})
+			if text, _ := next.(string); next == nil || due < text {
+				next = due
+			}
+		}
+		set := bson.D{{Key: "timers", Value: timers}, {Key: "nextDue", Value: next}}
+		if esdm.Field(row, "halted") == true {
+			var record any = true
+			if halt, ok := esdm.Field(row, "halt").(bson.D); ok {
+				record = halt
+			} else if text, ok := esdm.Field(row, "halted_on").(string); ok {
+				record = text
+			}
+			set = append(set, bson.E{Key: "halted", Value: record})
+		}
+		gone := bson.D{{Key: "halt", Value: ""}, {Key: "halted_on", Value: ""}, {Key: "strikes", Value: ""}, {Key: "failures", Value: ""}}
+		_, err := rows.UpdateOne(ctx, bson.D{{Key: "_id", Value: esdm.Field(row, "_id")}, {Key: "timers", Value: bson.D{{Key: "$type", Value: "array"}}}},
+			bson.D{{Key: "$set", Value: set}, {Key: "$unset", Value: gone}})
+		if err != nil {
+			return err
+		}
+	}
+	parked := db.Collection(esdm.InstanceInbox(name))
+	cursor, err = parked.Find(ctx, bson.D{{Key: "key", Value: bson.D{{Key: "$exists", Value: true}}}})
+	if err != nil {
+		return err
+	}
+	var entries []bson.D
+	if err := cursor.All(ctx, &entries); err != nil {
+		return err
+	}
+	for _, row := range entries {
+		var at any
+		if text, ok := millis(esdm.Field(row, "time")); ok {
+			at = text
+		}
+		event := bson.D{{Key: "id", Value: esdm.Field(row, "event")}, {Key: "position", Value: esdm.Field(row, "position")},
+			{Key: "type", Value: esdm.Field(row, "type")}, {Key: "time", Value: at}, {Key: "data", Value: esdm.Field(row, "data")}}
+		entry := bson.D{{Key: "instance", Value: esdm.Field(row, "key")}, {Key: "position", Value: esdm.Field(row, "position")}, {Key: "event", Value: event}}
+		if _, err := parked.ReplaceOne(ctx, bson.D{{Key: "_id", Value: esdm.Field(row, "_id")}}, entry); err != nil {
+			return err
+		}
+	}
+	return nil
+}

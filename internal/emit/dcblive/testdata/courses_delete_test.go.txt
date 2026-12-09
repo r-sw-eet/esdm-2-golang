@@ -1,0 +1,26 @@
+package dcb_test
+
+// A live test of the variant of examples/courses whose close-course deletes the course, which a boundary allows only
+// without a booked seat.
+
+import (
+	"fmt"
+	"testing"
+
+	"__MODULE__/enrolment"
+)
+
+func TestBoundaryJudgesADelete(t *testing.T) {
+	store := liveStore(t)
+	id := send(t, store, enrolment.AcceptOpenCourse, `{"title":"Yoga","seats":3}`).id(t)
+	closing := fmt.Sprintf(`{"id":%q,"minimum":1}`, id)
+	got := []string{
+		send(t, store, enrolment.AcceptBookSeat, fmt.Sprintf(`{"course":%q,"student":"s1","price":10}`, id)).told(),
+		send(t, store, enrolment.AcceptCloseCourse, closing).told(),
+		send(t, store, enrolment.AcceptReleaseSeat, fmt.Sprintf(`{"course":%q,"student":"s1"}`, id)).told(),
+		send(t, store, enrolment.AcceptCloseCourse, closing).told(),
+	}
+	if fmt.Sprint(got) != "[200 409 INVARIANT_VIOLATION nobody-is-left-behind 200 200]" {
+		t.Errorf("got %v", got)
+	}
+}

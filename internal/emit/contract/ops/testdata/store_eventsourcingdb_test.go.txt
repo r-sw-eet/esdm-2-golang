@@ -1,0 +1,168 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+
+	"__MODULE__/esdm"
+)
+
+const onPostgres = false
+
+func itPrefix() string {
+	if prefix := os.Getenv("ESDM_IT_PREFIX"); prefix != "" {
+		return prefix
+	}
+	return "esdm-golang-it"
+}
+
+// esdbContainer is an EventSourcingDB of one test, whose first event has the id 0; the test's end removes it.
+func esdbContainer(t *testing.T, options ...string) (name, url string) {
+	t.Helper()
+	// Docker draws its host ports where the outgoing connections of a busy box take theirs, so a port below that range is
+	// drawn here, and drawn again when it is taken.
+	for try := 1; ; try++ {
+		container := itPrefix() + "-esdb-" + freshName("")
+		port := fmt.Sprint(20_000 + rand.IntN(12_000))
+		args := append([]string{"run", "-d", "--name", container, "-p", "127.0.0.1:" + port + ":3000"}, options...)
+		args = append(args, "thenativeweb/eventsourcingdb:1.3.0", "run", "--api-token="+os.Getenv("ESDM_IT_ESDB_TOKEN"),
+			"--data-directory-temporary", "--http-enabled", "--https-enabled=false")
+		out, err := exec.Command("docker", args...).CombinedOutput()
+		t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", "-v", container).Run() })
+		if err == nil {
+			return container, esdbURL(t, container)
+		}
+		if try == 10 || !strings.Contains(string(out), "address already in use") {
+			t.Fatalf("docker run: %v\n%s", err, out)
+		}
+	}
+}
+
+func esdbURL(t *testing.T, name string) string {
+	t.Helper()
+	port, err := exec.Command("docker", "port", name, "3000/tcp").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := strings.TrimSpace(strings.Split(string(port), "\n")[0])
+	url := "http://" + address
+	eventually(t, "EventSourcingDB answers", func() bool {
+		response, err := http.Get(url + "/api/v2/system/ping")
+		if err != nil {
+			return false
+		}
+		response.Body.Close()
+		return response.StatusCode == http.StatusOK
+	}, 60*time.Second)
+	return url
+}
+
+func freshEventStore(t *testing.T) storeSettings {
+	t.Helper()
+	_, url := esdbContainer(t)
+	return storeSettings{url: url, token: os.Getenv("ESDM_IT_ESDB_TOKEN")}
+}
+
+func storeEnv(s storeSettings) []string {
+	return []string{"ESDB_URL=" + s.url, "ESDB_API_TOKEN=" + s.token}
+}
+
+// storeAddress is where the event store of the settings listens, and the settings with another address.
+func storeAddress(s storeSettings) string {
+	return strings.TrimPrefix(s.url, "http://")
+}
+
+func withStoreAddress(s storeSettings, address string) storeSettings {
+	s.url = "http://" + address
+	return s
+}
+
+// refusingReads is a store whose server refuses every read with an error that is no outage.
+func refusingReads(t *testing.T, x *kitApp) *esdm.Store {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Server", "EventSourcingDB/1.3.0")
+		http.Error(w, "invalid request", http.StatusBadRequest)
+	}))
+	t.Cleanup(server.Close)
+	store, err := esdm.NewStore(server.URL, "token", x.s.source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store
+}
+
+func readsAgain(_ *testing.T, x *kitApp) *esdm.Store {
+	return x.a.store
+}
+
+// restored puts another, empty event store behind the proxy.
+func restored(t *testing.T, _ *kitApp, p *proxy) {
+	t.Helper()
+	_, url := esdbContainer(t)
+	p.leadsTo(strings.TrimPrefix(url, "http://"))
+}
+
+// standIn is a server in place of EventSourcingDB whose answers the test writes.
+func standIn(t *testing.T, answer func(w http.ResponseWriter, r *http.Request)) *esdm.Store {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Server", "EventSourcingDB/1.3.0")
+		answer(w, r)
+	}))
+	t.Cleanup(server.CloseClientConnections)
+	t.Cleanup(server.Close)
+	store, err := esdm.NewStore(server.URL, "token", "https://it")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store
+}
+
+// feedLine is an event as one line of a feed of the v2 API.
+func feedLine(position int, ty, subject string, payload any) string {
+	hash := strings.Repeat("0", 64)
+	event := map[string]any{"specversion": "1.0", "id": fmt.Sprint(position), "time": "2026-01-01T00:00:00Z", "source": "https://it",
+		"subject": subject, "type": ty, "datacontenttype": "application/json", "data": map[string]any{"payload": payload, "nimbusMeta": map[string]any{}},
+		"hash": hash, "predecessorhash": hash}
+	text, _ := json.Marshal(map[string]any{"type": "event", "data": event})
+	return string(text) + "\n"
+}
+
+// withLarge is a server in place of the store, which takes no event above 64 KiB: it sends events of these types, then
+// a heartbeat each second.
+func withLarge(t *testing.T, _ *kitApp, types []largeEvents) *esdm.Store {
+	t.Helper()
+	var body strings.Builder
+	position := 0
+	for _, kind := range types {
+		for n, size := range kind.sizes {
+			body.WriteString(feedLine(position, kind.ty, fmt.Sprintf("/%s/%d", kind.ty, n), map[string]any{"text": strings.Repeat("x", size)}))
+			position++
+		}
+	}
+	lines := body.String()
+	return standIn(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, lines)
+		for {
+			w.(http.Flusher).Flush()
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(time.Second):
+			}
+			if _, err := io.WriteString(w, `{"type":"heartbeat","data":{}}`+"\n"); err != nil {
+				return
+			}
+		}
+	})
+}

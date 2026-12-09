@@ -1,0 +1,42 @@
+package managers_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"testing"
+
+	"lab/esdm"
+	"lab/managers"
+	"lab/policies"
+	"lab/process"
+	"lab/work"
+)
+
+func TestMappedNullLeavesAnOptionalFieldOut(t *testing.T) {
+	store, err := esdm.NewStore(os.Getenv("ESDB_URL"), os.Getenv("ESDB_API_TOKEN"), "https://esdm-extensions.io/lab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := fmt.Sprintf("i%d", rand.Int64())
+	data := esdm.NewObject("id", id, "extra", nil)
+	raw, _ := json.Marshal(map[string]any{"payload": json.RawMessage(esdm.Text(data))})
+	added := esdm.StoredEvent{ID: fmt.Sprint(rand.Int64N(1 << 50)), Type: "lab.item.item-added", Subject: "/item/" + id, Data: raw}
+	var copies []any
+	work.RunAddCopy = func(_ context.Context, _ *esdm.Store, data any, _ string, _ *string) (any, *esdm.APIError) {
+		copies = append(copies, data)
+		return nil, nil
+	}
+	if err := policies.OnCopyItem(context.Background(), store, added); err != nil {
+		t.Fatal(err)
+	}
+	step, err := process.OnEvent(managers.Copies{}, nil, process.FeedEvent{ID: "1", Position: 1, Type: "lab.item.item-added", Time: "2026-01-01T00:00:00.000Z", Data: data})
+	if err != nil || step == nil || len(step.Commands) != 1 {
+		t.Fatalf("a step with one command: %v %v", step, err)
+	}
+	if len(copies) != 1 || !esdm.Same(copies[0], data) || !esdm.Same(step.Commands[0].Data, data) {
+		t.Errorf("policy %s, process %s, want %s", esdm.Text(copies), esdm.Text(step.Commands[0].Data), esdm.Text(data))
+	}
+}

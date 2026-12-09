@@ -1,0 +1,177 @@
+package esdm
+
+// A proxy in front of the PostgreSQL of the tests: a rule sees the bytes of each read, from the app or from the server,
+// and passes them, or passes a part and breaks both connections.
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/binary"
+	"io"
+	"net"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// kitAct: pass all bytes (-1), or pass this many and break.
+type kitAct int
+
+const passAll kitAct = -1
+
+type pgProxy struct {
+	mu   sync.Mutex
+	rule func(fromApp bool, bytes []byte) kitAct
+}
+
+func (p *pgProxy) setRule(rule func(bool, []byte) kitAct) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.rule = rule
+}
+
+func (p *pgProxy) act(fromApp bool, bytes []byte) kitAct {
+	p.mu.Lock()
+	rule := p.rule
+	p.mu.Unlock()
+	if rule == nil {
+		return passAll
+	}
+	return rule(fromApp, bytes)
+}
+
+// pgBefore is a proxy in front of the database of a URL, and the URL through it. With a certificate it answers the
+// app's SSL request and speaks TLS to the app; the server behind it gets plain bytes.
+func pgBefore(t *testing.T, database string, cert *tls.Certificate) (*pgProxy, string) {
+	t.Helper()
+	parsed, err := url.Parse(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	p := &pgProxy{}
+	host := parsed.Host
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go p.pipe(conn, host, cert)
+		}
+	}()
+	parsed.Host = listener.Addr().String()
+	return p, parsed.String()
+}
+
+func (p *pgProxy) pipe(conn net.Conn, host string, cert *tls.Certificate) {
+	defer conn.Close()
+	if cert != nil {
+		var first [8]byte
+		if _, err := io.ReadFull(conn, first[:]); err != nil || binary.BigEndian.Uint32(first[4:]) != 80877103 {
+			return
+		}
+		if _, err := conn.Write([]byte("S")); err != nil {
+			return
+		}
+		secured := tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{*cert}})
+		if err := secured.Handshake(); err != nil {
+			return
+		}
+		conn = secured
+	}
+	upstream, err := net.Dial("tcp", host)
+	if err != nil {
+		return
+	}
+	defer upstream.Close()
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			_ = conn.Close()
+			_ = upstream.Close()
+		})
+	}
+	copyWith := func(from, to net.Conn, fromApp bool) {
+		defer stop()
+		buf := make([]byte, 256*1024)
+		for {
+			n, err := from.Read(buf)
+			if n > 0 {
+				act := p.act(fromApp, buf[:n])
+				if act >= 0 {
+					_, _ = to.Write(buf[:act])
+					return
+				}
+				if _, err := to.Write(buf[:n]); err != nil {
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}
+	go copyWith(conn, upstream, true)
+	copyWith(upstream, conn, false)
+}
+
+// rowEnds are where the data rows of a server read end, in order.
+func rowEnds(bytes []byte) []int {
+	var ends []int
+	for at := 0; at+5 <= len(bytes); {
+		next := at + 1 + int(binary.BigEndian.Uint32(bytes[at+1:at+5]))
+		if bytes[at] == 'D' && next <= len(bytes) {
+			ends = append(ends, next)
+		}
+		at = next
+	}
+	return ends
+}
+
+// pgAdmin is a connection to a database of the tests as the owner.
+func pgAdmin(t *testing.T, database string) *pgx.Conn {
+	t.Helper()
+	conn, err := pgx.Connect(context.Background(), database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close(context.Background()) })
+	return conn
+}
+
+// pgRole is a login role that owns nothing, and the URL of a database as it.
+func pgRole(t *testing.T, database string) (string, string) {
+	t.Helper()
+	name := "r" + kitHex(8)
+	admin := pgAdmin(t, os.Getenv("ESDM_IT_POSTGRES_URL"))
+	if _, err := admin.Exec(context.Background(), "CREATE ROLE "+name+" LOGIN PASSWORD 'pass'"); err != nil {
+		t.Fatal(err)
+	}
+	host := database[strings.Index(database, "@"):]
+	return name, "postgres://" + name + ":pass" + host
+}
+
+// pgStoreAt is a store at a URL, closed after the test.
+func pgStoreAt(t *testing.T, url string) *Store {
+	t.Helper()
+	store, err := NewStore(url, "https://it")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(store.Close)
+	return store
+}
+
+// put appends one event to a subject.
+func put(store *Store, subject string) error {
+	return store.Append(context.Background(), subject, []Written{{Type: "test.row.a", Payload: NewObject("a", Number(1))}}, nil, "corr", nil)
+}

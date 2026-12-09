@@ -1,0 +1,130 @@
+package esdm
+
+import (
+	"context"
+	"errors"
+	mathrand "math/rand/v2"
+	"time"
+)
+
+const (
+	// BoundaryPause is the first pause after a lost race on a boundary; it doubles up to MaxBoundaryPause.
+	BoundaryPause    = 25 * time.Millisecond
+	MaxBoundaryPause = time.Second
+	// BoundaryDeadline is the time after which a write that lost a race on a boundary is not tried again.
+	BoundaryDeadline = 20 * time.Second
+)
+
+// Guard judges the consistency boundaries of a write (0007): the conditions its append adds, the boundary a lost race
+// is reported on ("" when it touches none), or the refusal.
+type Guard func(ctx context.Context, events []Written) ([]Precondition, string, *APIError)
+
+// races are the lost races of one write.
+type races struct {
+	command string
+	begun   time.Time
+	lost    int
+}
+
+// again waits for the next try, or is the answer when there is none. A write on a boundary waits a random part of a
+// pause that doubles; one that touches no boundary tries as a mutate does.
+func (r *races) again(ctx context.Context, boundary string) *APIError {
+	r.lost++
+	if boundary == "" {
+		if r.lost >= Attempts {
+			return ConcurrencyConflict(r.command)
+		}
+		Backoff(r.lost)
+		return nil
+	}
+	if r.lost >= BoundaryAttempts || time.Since(r.begun) > BoundaryDeadline {
+		return ConcurrentWrite(r.command, boundary, r.lost)
+	}
+	most := min(BoundaryPause<<min(r.lost-1, 10), MaxBoundaryPause)
+	timer := time.NewTimer(time.Duration(mathrand.Int64N(int64(most))))
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+	return nil
+}
+
+// MutateChecked is M2 `mutate_checked`: a mutate whose events a consistency boundary consults. It decides, judges every
+// instance the new events touch, appends under one condition over all of them, and starts again after a lost race.
+func MutateChecked[E Event](ctx context.Context, store *Store, subject, name, correlationID string, causation *string, decode Decoder[E], guard Guard, decide func([]E) ([]E, error)) *APIError {
+	r := races{command: name, begun: time.Now()}
+	for {
+		loaded, err := Load(ctx, store, subject, decode)
+		if err != nil {
+			return StoreAPIError(err)
+		}
+		if loaded.Token == "" {
+			return IllegalTransitionOf(name, "").API()
+		}
+		if loaded.CausedBy(causation) {
+			return nil
+		}
+		events, err := decide(loaded.Events)
+		if err != nil {
+			return domain(err)
+		}
+		written := wire(events)
+		conditions, boundary, refusal := guard(ctx, written)
+		if refusal != nil {
+			return refusal
+		}
+		err = store.Append(ctx, subject, written, append([]Precondition{UnchangedSince(subject, loaded.Token)}, conditions...), correlationID, causation)
+		var lost *PreconditionFailed
+		if err == nil {
+			return nil
+		} else if !errors.As(err, &lost) {
+			return refused(err, func() *APIError { return ConcurrencyConflict(name) })
+		}
+		if answer := r.again(ctx, boundary); answer != nil {
+			return answer
+		}
+	}
+}
+
+// CreateChecked is a create under the boundaries its events touch: like MutateChecked, on a subject without events. A
+// lost race on a subject that has events now is this reaction's own replay or a taken id.
+func CreateChecked[E Event](ctx context.Context, store *Store, subject, name, correlationID string, causation *string, guard Guard, decide func() ([]E, error)) *APIError {
+	if replayed, err := Replayed(ctx, store, subject, causation); err != nil {
+		return StoreAPIError(err)
+	} else if replayed {
+		return nil
+	}
+	r := races{command: name, begun: time.Now()}
+	for {
+		events, err := decide()
+		if err != nil {
+			return domain(err)
+		}
+		written := wire(events)
+		conditions, boundary, refusal := guard(ctx, written)
+		if refusal != nil {
+			return refusal
+		}
+		err = store.Append(ctx, subject, written, append([]Precondition{UnchangedSince(subject, "")}, conditions...), correlationID, causation)
+		var lost *PreconditionFailed
+		if err == nil {
+			return nil
+		} else if !errors.As(err, &lost) {
+			return refused(err, func() *APIError { return SubjectNotPristine(subject) })
+		}
+		taken, err := Load[struct{}](ctx, store, subject, nil)
+		if err != nil {
+			return StoreAPIError(err)
+		}
+		if taken.Token != "" {
+			if taken.CausedBy(causation) {
+				return nil
+			}
+			return SubjectNotPristine(subject)
+		}
+		if answer := r.again(ctx, boundary); answer != nil {
+			return answer
+		}
+	}
+}

@@ -1,0 +1,631 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+
+	"__MODULE__/esdm"
+)
+
+// The runner of M8 on a scripted subscription: its feed is a list in memory, its handler does what the plan says.
+
+type fake struct {
+	position int64
+	subject  string
+}
+
+func feed3() []fake {
+	return []fake{{1, "a"}, {2, "a"}, {3, "a"}}
+}
+
+func ownKeys() []fake {
+	return []fake{{1, "a"}, {2, "b"}, {3, "c"}}
+}
+
+type does struct {
+	kind   string
+	millis int
+}
+
+var (
+	passes = does{kind: "passes"}
+	fails  = does{kind: "fails"}
+	outage = does{kind: "outage"}
+	panics = does{kind: "panics"}
+	held   = does{kind: "held"}
+)
+
+func takes(millis int) does { return does{"takes", millis} }
+
+type scripted struct {
+	mu      sync.Mutex
+	events  []fake
+	handles map[int64][]does
+	keys    map[int64][]does
+	// runs is every run of the handler: the position when it starts, and again negative when it ends.
+	runs []int64
+	gate chan struct{}
+	once sync.Once
+}
+
+func newScripted(events []fake, handles map[int64][]does) *scripted {
+	if handles == nil {
+		handles = map[int64][]does{}
+	}
+	return &scripted{events: events, handles: handles, keys: map[int64][]does{}, gate: make(chan struct{})}
+}
+
+func (s *scripted) runsOf(position int64) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, p := range s.runs {
+		if p == position {
+			n++
+		}
+	}
+	return n
+}
+
+func (s *scripted) started() []int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []int64
+	for _, p := range s.runs {
+		if p >= 0 {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func (s *scripted) allRuns() []int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.runs)
+}
+
+func (s *scripted) ended(position int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Contains(s.runs, -position)
+}
+
+func (s *scripted) release() { s.once.Do(func() { close(s.gate) }) }
+
+func (s *scripted) fixed(position int64) {
+	s.mu.Lock()
+	delete(s.handles, position)
+	s.mu.Unlock()
+}
+
+func (s *scripted) store(position int64, subject string) {
+	s.mu.Lock()
+	s.events = append(s.events, fake{position, subject})
+	s.mu.Unlock()
+}
+
+func next(plan map[int64][]does, position int64) does {
+	left, ok := plan[position]
+	switch {
+	case !ok || len(left) == 0:
+		return passes
+	case len(left) > 1:
+		plan[position] = left[1:]
+	}
+	return left[0]
+}
+
+func (s *scripted) SameStore(context.Context, *int64, *esdm.Last) error { return nil }
+
+func (s *scripted) Settles() time.Duration { return 0 }
+
+func (s *scripted) Feed(ctx context.Context, after *int64) (*esdm.Feed, error) {
+	last := int64(-1)
+	if after != nil {
+		last = *after
+	}
+	return esdm.FeedOf(ctx, func(ctx context.Context) (esdm.StoredEvent, error) {
+		for {
+			s.mu.Lock()
+			for _, e := range s.events {
+				if e.position > last {
+					s.mu.Unlock()
+					last = e.position
+					return esdm.StoredEvent{ID: fmt.Sprint(e.position), Type: "test.row.a", Subject: "/" + e.subject}, nil
+				}
+			}
+			s.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return esdm.StoredEvent{}, ctx.Err()
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+	}), nil
+}
+
+func (s *scripted) Key(event esdm.StoredEvent) (*string, error) {
+	position, _ := esdm.Position(event.ID)
+	s.mu.Lock()
+	step := next(s.keys, position)
+	s.mu.Unlock()
+	switch step.kind {
+	case "panics":
+		panic("no key")
+	case "fails":
+		return nil, esdm.FatalFailure("no key")
+	}
+	key := strings.TrimPrefix(event.Subject, "/")
+	return &key, nil
+}
+
+func (s *scripted) Handle(event esdm.StoredEvent) error {
+	position, _ := esdm.Position(event.ID)
+	s.mu.Lock()
+	s.runs = append(s.runs, position)
+	step := next(s.handles, position)
+	s.mu.Unlock()
+	switch step.kind {
+	case "fails":
+		return esdm.FatalFailure("boom")
+	case "outage":
+		return esdm.TransientFailure("away")
+	case "panics":
+		panic("boom")
+	case "takes":
+		time.Sleep(time.Duration(step.millis) * time.Millisecond)
+	case "held":
+		<-s.gate
+	}
+	s.mu.Lock()
+	s.runs = append(s.runs, -position)
+	s.mu.Unlock()
+	return nil
+}
+
+const runnerID = "test_1"
+
+// subscriptionRun is a scripted subscription on a read store of its own, and what the store says of it.
+type subscriptionRun struct {
+	t        *testing.T
+	db       *mongo.Database
+	registry *esdm.Registry
+	done     chan struct{}
+}
+
+func runScripted(t *testing.T, s *scripted, stored bson.D) *subscriptionRun {
+	t.Helper()
+	name := freshName("r")
+	db := mongoClient(t, name).Database(name)
+	t.Cleanup(func() { _ = db.Drop(context.Background()) })
+	row := append(esdm.Running(), bson.E{Key: "_id", Value: runnerID}, bson.E{Key: "position", Value: nil})
+	for _, e := range stored {
+		row = slices.DeleteFunc(row, func(f bson.E) bool { return f.Key == e.Key })
+		row = append(row, e)
+	}
+	if _, err := db.Collection(esdm.Subscriptions).InsertOne(context.Background(), row); err != nil {
+		t.Fatal(err)
+	}
+	r := &subscriptionRun{t: t, db: db}
+	r.again(s)
+	return r
+}
+
+// again is a new worker on the same store; the old one is told to stop.
+func (r *subscriptionRun) again(s *scripted) {
+	if r.registry != nil {
+		r.registry.Stopping().End()
+	}
+	registry := esdm.NewRegistry(r.db, []string{runnerID}, nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		esdm.RunSubscription(registry, runnerID, &esdm.Lanes{}, s)
+	}()
+	r.registry, r.done = registry, done
+	r.t.Cleanup(registry.Stopping().End)
+}
+
+func (r *subscriptionRun) finished() bool {
+	select {
+	case <-r.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (r *subscriptionRun) row() bson.D {
+	var doc bson.D
+	if err := r.db.Collection(esdm.Subscriptions).FindOne(context.Background(), bson.D{{Key: "_id", Value: runnerID}}).Decode(&doc); err != nil {
+		r.t.Fatal(err)
+	}
+	return doc
+}
+
+func (r *subscriptionRun) status() esdm.SubscriptionRow {
+	rows, err := r.registry.All(context.Background())
+	if err != nil || len(rows) == 0 {
+		r.t.Fatalf("the status: %v", err)
+	}
+	return rows[0]
+}
+
+func (r *subscriptionRun) cursor() *int64 {
+	position, err := esdm.LoadCursor(context.Background(), r.db, runnerID)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return position
+}
+
+func (r *subscriptionRun) untilCursor(position int64) {
+	r.t.Helper()
+	eventually(r.t, fmt.Sprintf("the cursor at %d", position), func() bool { return samePlace(r.cursor(), &position) })
+}
+
+func (r *subscriptionRun) until(state string) esdm.SubscriptionRow {
+	r.t.Helper()
+	eventually(r.t, "the state "+state, func() bool { return r.status().State == state })
+	return r.status()
+}
+
+func eventID(row esdm.SubscriptionRow) string {
+	if row.EventID == nil {
+		return ""
+	}
+	return *row.EventID
+}
+
+// haltedAt waits for the halt at the event with 3 attempts, and the cursor once the older events are done.
+func (r *subscriptionRun) haltedAt(event string, cursor *int64) {
+	r.t.Helper()
+	eventually(r.t, "the halt at "+event, func() bool { s := r.status(); return s.State == "halted" && eventID(s) == event })
+	if attempts := r.status().Attempts; attempts != 3 {
+		r.t.Fatalf("halted with %d attempts", attempts)
+	}
+	eventually(r.t, "the saved cursor "+shown(cursor), func() bool { return samePlace(r.cursor(), cursor) })
+}
+
+func failuresOf(row bson.D) bson.D {
+	failures, _ := esdm.Field(row, "failures").(bson.D)
+	return failures
+}
+
+func skippedOf(row bson.D) []string {
+	var out []string
+	list, _ := esdm.Field(row, "skipped").(bson.A)
+	for _, item := range list {
+		out = append(out, fmt.Sprint(item))
+	}
+	return out
+}
+
+func TestTransientIsRetriedForEver(t *testing.T) {
+	taken := recordPauses(t)
+	plan := slices.Repeat([]does{outage}, 10)
+	s := newScripted(feed3(), map[int64][]does{2: append(plan, passes)})
+	r := runScripted(t, s, nil)
+	r.untilCursor(3)
+	if n := s.runsOf(2); n != 11 {
+		t.Fatalf("%d runs of event 2", n)
+	}
+	var millis []int64
+	for _, pause := range taken.all() {
+		millis = append(millis, pause.Milliseconds())
+	}
+	if want := []int64{500, 1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000, 30000}; !slices.Equal(millis, want) {
+		t.Fatalf("pauses %v, want %v", millis, want)
+	}
+	if status := r.until("running"); status.Attempts != 0 {
+		t.Fatalf("attempts %d", status.Attempts)
+	}
+	if failures := failuresOf(r.row()); len(failures) != 0 {
+		t.Fatalf("stored counts %v", failures)
+	}
+}
+
+func TestLaneKeyRunsUnderTheRule(t *testing.T) {
+	recordPauses(t)
+	s := newScripted(feed3(), nil)
+	s.keys[2] = []does{panics}
+	r := runScripted(t, s, nil)
+	r.haltedAt("2", at(1))
+	if started := s.started(); !slices.Equal(started, []int64{1}) {
+		t.Fatalf("started %v", started)
+	}
+}
+
+func TestOutagesBetweenNeitherCountNorClear(t *testing.T) {
+	recordPauses(t)
+	s := newScripted(feed3(), map[int64][]does{2: {fails, outage, fails, outage, outage, fails}})
+	r := runScripted(t, s, nil)
+	r.haltedAt("2", at(1))
+	if n := s.runsOf(2); n != 6 {
+		t.Fatalf("%d runs of event 2", n)
+	}
+}
+
+func TestPassedEarlierStepKeepsTheCount(t *testing.T) {
+	recordPauses(t)
+	s := newScripted(feed3(), map[int64][]does{2: {fails}})
+	s.keys[2] = []does{fails, passes}
+	r := runScripted(t, s, bson.D{{Key: "position", Value: int64(1)}, {Key: "failures", Value: bson.D{{Key: "2", Value: int64(1)}}}})
+	r.haltedAt("2", at(1))
+	if n := s.runsOf(2); n != 1 {
+		t.Fatalf("%d runs of the handler", n)
+	}
+}
+
+func TestKeysRunSideBySideOneKeyInOrder(t *testing.T) {
+	subjects := []string{"s1", "s2", "s3", "s4"}
+	var events []fake
+	for n := range 20 {
+		events = append(events, fake{int64(n + 1), subjects[n%4]})
+	}
+	s := newScripted(events, map[int64][]does{1: {takes(500)}})
+	r := runScripted(t, s, nil)
+	eventually(t, "the first event ends", func() bool { return s.ended(1) })
+	ended := 0
+	for _, p := range s.allRuns() {
+		if p == -1 {
+			break
+		}
+		if p < 0 {
+			ended++
+		}
+	}
+	if ended != 15 {
+		t.Fatalf("%d events ended before the first one: %v", ended, s.allRuns())
+	}
+	r.untilCursor(20)
+	started := s.started()
+	for subject := range int64(4) {
+		var of []int64
+		for _, p := range started {
+			if (p-1)%4 == subject {
+				of = append(of, p)
+			}
+		}
+		if len(of) != 5 || !slices.IsSorted(of) {
+			t.Fatalf("subject %d: %v", subject, of)
+		}
+	}
+}
+
+func TestHaltStopsItsKey(t *testing.T) {
+	recordPauses(t)
+	s := newScripted(feed3(), map[int64][]does{2: {fails}})
+	r := runScripted(t, s, nil)
+	r.haltedAt("2", at(1))
+	if n := s.runsOf(3); n != 0 {
+		t.Fatalf("event 3 ran %d times before the repair", n)
+	}
+	s.fixed(2)
+	if _, err := r.registry.Retry(context.Background(), runnerID); err != nil {
+		t.Fatal(err)
+	}
+	r.untilCursor(3)
+	if started := s.started(); !slices.Equal(started, []int64{1, 2, 2, 2, 2, 3}) {
+		t.Fatalf("started %v", started)
+	}
+}
+
+func TestOlderEventsOfOtherKeysFinish(t *testing.T) {
+	recordPauses(t)
+	s := newScripted([]fake{{1, "a"}, {2, "b"}}, map[int64][]does{1: {takes(300)}, 2: {fails}})
+	r := runScripted(t, s, nil)
+	r.haltedAt("2", at(1))
+	if !s.ended(1) {
+		t.Fatal("event 1 was not handled")
+	}
+}
+
+func TestRepairWhileAnotherLaneWrites(t *testing.T) {
+	recordPauses(t)
+	s := newScripted([]fake{{1, "a"}, {2, "b"}}, map[int64][]does{1: {takes(1500)}, 2: {fails}})
+	r := runScripted(t, s, nil)
+	r.until("halted")
+	s.fixed(2)
+	if _, err := r.registry.Retry(context.Background(), runnerID); err != nil {
+		t.Fatal(err)
+	}
+	s.store(3, "c")
+	r.untilCursor(3)
+	if one, three := s.runsOf(1), s.runsOf(3); one != 1 || three != 1 {
+		t.Fatalf("runs of 1 and 3: %d, %d", one, three)
+	}
+	if status := r.until("running"); status.Attempts != 0 {
+		t.Fatalf("attempts %d", status.Attempts)
+	}
+}
+
+func TestSkipLosesNoOlderEvent(t *testing.T) {
+	s := newScripted(ownKeys(), map[int64][]does{1: {outage}, 2: {fails}})
+	r := runScripted(t, s, nil)
+	r.until("halted")
+	tried := s.runsOf(1)
+	time.Sleep(3700 * time.Millisecond)
+	if n := s.runsOf(1); n != tried {
+		t.Fatalf("event 1 was tried again behind the halt: %d, then %d", tried, n)
+	}
+	if _, err := r.registry.Skip(context.Background(), runnerID, "2"); err != nil {
+		t.Fatal(err)
+	}
+	row := r.row()
+	if esdm.Field(row, "position") != nil || !slices.Equal(skippedOf(row), []string{"2"}) {
+		t.Fatalf("after the skip: %v", row)
+	}
+	s.fixed(1)
+	r.untilCursor(3)
+	if !s.ended(1) || !s.ended(3) || s.runsOf(2) != 3 {
+		t.Fatalf("runs %v", s.allRuns())
+	}
+	if skipped := skippedOf(r.row()); len(skipped) != 0 {
+		t.Fatalf("skipped %v", skipped)
+	}
+	r.until("running")
+}
+
+func TestSkippedEventSurvivesARestart(t *testing.T) {
+	recordPauses(t)
+	s := newScripted(ownKeys(), nil)
+	s.keys[2] = []does{fails}
+	r := runScripted(t, s, bson.D{{Key: "skipped", Value: bson.A{"2"}}})
+	r.untilCursor(3)
+	if started := s.started(); !slices.Equal(started, []int64{1, 3}) {
+		t.Fatalf("started %v", started)
+	}
+	row := r.row()
+	if len(skippedOf(row)) != 0 || esdm.Field(row, "state") != "running" {
+		t.Fatalf("row %v", row)
+	}
+}
+
+func TestHaltBehindTheCursorOfAnotherWorker(t *testing.T) {
+	log := recordLog(t)
+	pausesOf(t, 400*time.Millisecond)
+	s := newScripted(ownKeys(), map[int64][]does{1: {fails}})
+	r := runScripted(t, s, nil)
+	eventually(t, "event 1 fails", func() bool { return s.runsOf(1) == 1 })
+	update := bson.D{{Key: "$set", Value: bson.D{{Key: "position", Value: int64(1)}}}}
+	if _, err := r.db.Collection(esdm.Subscriptions).UpdateOne(context.Background(), bson.D{{Key: "_id", Value: runnerID}}, update); err != nil {
+		t.Fatal(err)
+	}
+	r.untilCursor(3)
+	if s.runsOf(1) != 3 || !s.ended(2) || !s.ended(3) {
+		t.Fatalf("runs %v", s.allRuns())
+	}
+	eventually(t, "running without counts", func() bool {
+		row := r.row()
+		return esdm.Field(row, "state") == "running" && len(failuresOf(row)) == 0
+	})
+	told := 0
+	for _, line := range log.lines() {
+		if strings.Contains(line, "level=WARN") && strings.Contains(line, "the stored cursor is past it") {
+			told++
+		}
+	}
+	if told != 1 {
+		t.Fatalf("%d warnings: %v", told, log.lines())
+	}
+}
+
+func TestHaltWithoutARecordIsNotLost(t *testing.T) {
+	pausesOf(t, 400*time.Millisecond)
+	s := newScripted(feed3(), map[int64][]does{2: {fails}})
+	r := runScripted(t, s, nil)
+	eventually(t, "event 2 fails", func() bool { return s.runsOf(2) == 1 })
+	if _, err := r.db.Collection(esdm.Subscriptions).DeleteOne(context.Background(), bson.D{{Key: "_id", Value: runnerID}}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the feed ends", r.finished)
+	if started := s.started(); !slices.Equal(started, []int64{1, 2, 2, 2}) {
+		t.Fatalf("started %v", started)
+	}
+}
+
+func TestOneBlockedKeyDoesNotStopTheFeed(t *testing.T) {
+	var events []fake
+	plan := map[int64][]does{}
+	for position := int64(1); position <= 70; position++ {
+		subject := "blocked"
+		plan[position] = []does{held}
+		if position > 40 {
+			subject = fmt.Sprintf("k%d", position)
+			plan[position] = []does{takes(50)}
+		}
+		events = append(events, fake{position, subject})
+	}
+	s := newScripted(events, plan)
+	r := runScripted(t, s, nil)
+	eventually(t, "the 30 others", func() bool {
+		for position := int64(41); position <= 70; position++ {
+			if !s.ended(position) {
+				return false
+			}
+		}
+		return true
+	})
+	var blocked []int64
+	for _, p := range s.started() {
+		if p <= 40 {
+			blocked = append(blocked, p)
+		}
+	}
+	if !slices.Equal(blocked, []int64{1}) {
+		t.Fatalf("blocked events started: %v", blocked)
+	}
+	s.release()
+	r.untilCursor(70)
+	blocked, most, now := nil, 0, 0
+	for _, p := range s.allRuns() {
+		if p >= 1 && p <= 40 {
+			blocked = append(blocked, p)
+		}
+		if p > 0 {
+			now++
+		} else {
+			now--
+		}
+		most = max(most, now)
+	}
+	want := make([]int64, 40)
+	for i := range want {
+		want[i] = int64(i + 1)
+	}
+	if !slices.Equal(blocked, want) {
+		t.Fatalf("order of the blocked key: %v", blocked)
+	}
+	if most > 16 {
+		t.Fatalf("%d handlers at once", most)
+	}
+}
+
+func TestHaltWinsOverARetry(t *testing.T) {
+	name := freshName("r")
+	db := mongoClient(t, name).Database(name)
+	t.Cleanup(func() { _ = db.Drop(context.Background()) })
+	const id = "rows_1"
+	row := append(esdm.Running(), bson.E{Key: "_id", Value: id}, bson.E{Key: "position", Value: nil})
+	if _, err := db.Collection(esdm.Subscriptions).InsertOne(context.Background(), row); err != nil {
+		t.Fatal(err)
+	}
+	registry := esdm.NewRegistry(db, []string{id}, nil)
+	registry.Register(id)
+	slot := func(event string) esdm.Slot { return esdm.EventSlot(event, "test.row.a") }
+	halted := func(registry *esdm.Registry) {
+		t.Helper()
+		rows, err := registry.All(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := rows[0]
+		if s.State != "halted" || eventID(s) != "2" || s.Error == nil || *s.Error != "broken" || s.Attempts != 3 {
+			t.Fatalf("status %v", s.Entry())
+		}
+	}
+	registry.Retrying(id, slot("1"), "slow", 0)
+	registry.Halt(id, slot("2"), "broken", 3)
+	halted(registry)
+	registry.Retrying(id, slot("1"), "slow", 1)
+	halted(registry)
+	registry.Passed(id, slot("1"))
+	halted(registry)
+	other := esdm.NewRegistry(db, []string{id}, nil)
+	other.Retrying(id, slot("1"), "late", 0)
+	halted(other)
+	other.Failed(id, slot("1"), "late", 1)
+	halted(other)
+	other.Passed(id, slot("1"))
+	halted(other)
+}

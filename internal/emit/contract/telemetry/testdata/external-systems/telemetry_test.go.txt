@@ -1,0 +1,41 @@
+package main
+
+// The telemetry of a failed append on the external-systems app, copied there by the package contract/telemetry.
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"testing"
+	"time"
+
+	"__MODULE__/esdm"
+	"__MODULE__/listing"
+)
+
+func TestTelemetryFailedAppendIsAnErrorSpan(t *testing.T) {
+	a := tmApp(t)
+	exported := tmExport(t)
+	id, name, email := fmt.Sprintf("d1-%d", time.Now().UnixNano()), "Firma", "firma@example.org"
+	listed := func() ([]listing.CompanyEvent, error) {
+		return []listing.CompanyEvent{listing.Listed{Id: &id, Name: &name, Email: &email}}, nil
+	}
+	for _, taken := range []bool{false, true} {
+		refused := esdm.Create(context.Background(), a.store, listing.Subject(id), "c", nil, listed)
+		if (refused != nil) != taken {
+			t.Fatalf("create (taken %t): %v", taken, refused)
+		}
+	}
+	write := tmStore() + ".writeEvents"
+	var failed []bool
+	for _, s := range exported.named(write) {
+		failed = append(failed, s.error)
+	}
+	if !slices.Equal(failed, []bool{false, true}) {
+		t.Fatalf("store spans failed %v", failed)
+	}
+	want := []tmPoint{{`{"operation":"writeEvents","status":"error"}`, 1}, {`{"operation":"writeEvents","status":"success"}`, 1}}
+	if got := exported.measured(t)[tmStore()+"_operation_total"].points; !slices.Equal(got, want) {
+		t.Fatalf("%s_operation_total %v", tmStore(), got)
+	}
+}

@@ -1,0 +1,600 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+
+	"__MODULE__/esdm"
+	"__MODULE__/policies"
+	"__MODULE__/process"
+)
+
+const (
+	blockOnFee     = "policy_block_on_fee_1"
+	stockFirstCopy = "policy_stock_first_copy_1"
+)
+
+func (x *kitApp) fineCharged(id, reader string) {
+	x.put("/fine/"+id, "library.fine.fine-charged", map[string]any{"id": id, "readerId": reader, "loanId": "l1", "amount": 200})
+}
+
+func title(id string) map[string]any {
+	return map[string]any{"id": id, "title": "T", "authors": "A", "isbn": "i", "year": 2020, "subjects": []any{"S"}, "genre": "g",
+		"branch": "b", "lat": 1, "lng": 2, "inventoryNumber": "n-" + id, "shelfMark": "s"}
+}
+
+func copyOfT1() map[string]any {
+	copied := title("c1")
+	copied["titleId"] = "t1"
+	return copied
+}
+
+func (x *kitApp) cataloged(id string) {
+	x.put("/title/"+id, "library.title.title-cataloged", title(id))
+}
+
+func (x *kitApp) reader(id string) {
+	x.put("/reader/"+id, "library.reader.reader-registered", map[string]any{"id": id, "name": "R", "email": id + "@example.org"})
+	x.put("/reader/"+id, "library.reader.card-issued", map[string]any{"id": id, "cardNumber": "n", "validUntil": "2099-01-01"})
+}
+
+func (x *kitApp) ofType(ty string) []esdm.StoredEvent {
+	return slices.DeleteFunc(x.events(), func(e esdm.StoredEvent) bool { return e.Type != ty })
+}
+
+// running is a subscription the test runs by hand with a registry of its own, as a worker would; stop ends it.
+type running struct {
+	registry *esdm.Registry
+	done     chan struct{}
+}
+
+func (x *kitApp) runProjection(store *esdm.Store, id string, handle func(esdm.StoredEvent) error, key func(esdm.StoredEvent) *string) *running {
+	r := &running{registry: newRegistry(x.db()), done: make(chan struct{})}
+	go func() {
+		defer close(r.done)
+		esdm.RunProjection(r.registry, store, id, handle, key)
+	}()
+	x.t.Cleanup(r.stop)
+	return r
+}
+
+func (r *running) stop() {
+	r.registry.Stopping().End()
+	select {
+	case <-r.done:
+	case <-time.After(15 * time.Second):
+	}
+}
+
+// passesAll waits until the cursor of a subscription is at the newest event.
+func (x *kitApp) passesAll(id string) {
+	x.t.Helper()
+	last := x.head()
+	eventually(x.t, "the cursor at the end", func() bool {
+		cursor := x.cursor(id)
+		return cursor != nil && *cursor >= *last
+	})
+}
+
+func TestInfrastructureFailureReachesTheRule(t *testing.T) {
+	x := ready(t)
+	x.reader("r1")
+	x.fineCharged("e1", "r1")
+	cut := newProxy(t, storeAddress(x.s.eventStore))
+	behind := x.s
+	behind.eventStore = withStoreAddress(x.s.eventStore, cut.address())
+	store, err := openEventStore(behind)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { closeStore(store) })
+	cut.cut()
+	var sends atomic.Int64
+	x.runProjection(x.a.store, blockOnFee, func(event esdm.StoredEvent) error {
+		sends.Add(1)
+		return policies.OnBlockOnFee(context.Background(), store, event)
+	}, policies.KeyBlockOnFee)
+	eventually(t, "the policy retries", func() bool { return x.status(blockOnFee).State == "retrying" })
+	if attempts := x.status(blockOnFee).Attempts; attempts != 0 {
+		t.Fatalf("attempts %d", attempts)
+	}
+	cut.open()
+	x.passesAll(blockOnFee)
+	eventually(t, "the policy runs", func() bool { return x.status(blockOnFee).State == "running" })
+	if sends.Load() < 2 {
+		t.Fatalf("%d sends", sends.Load())
+	}
+	if blocked := x.ofType("library.reader.reader-blocked"); len(blocked) != 1 {
+		t.Fatalf("%d blocks", len(blocked))
+	}
+}
+
+// heldBack runs a policy whose first event of a subject waits until the other lane ended, and checks the order.
+func heldBack(t *testing.T, x *kitApp, id string, run func(context.Context, *esdm.Store, esdm.StoredEvent) error,
+	key func(esdm.StoredEvent) *string, first, same, other string) {
+	var mu sync.Mutex
+	var seen []string
+	note := func(line string) {
+		mu.Lock()
+		seen = append(seen, line)
+		mu.Unlock()
+	}
+	count := func(what, subject string) int {
+		mu.Lock()
+		defer mu.Unlock()
+		n := 0
+		for _, line := range seen {
+			if strings.HasPrefix(line, what+" "+subject+"@") {
+				n++
+			}
+		}
+		return n
+	}
+	open := make(chan struct{})
+	var held atomic.Bool
+	held.Store(true)
+	x.runProjection(x.a.store, id, func(event esdm.StoredEvent) error {
+		name := event.Subject + "@" + event.ID
+		note("begins " + name)
+		if event.Subject == first && held.CompareAndSwap(true, false) {
+			<-open
+		}
+		if err := run(context.Background(), x.a.store, event); err != nil {
+			t.Errorf("the reaction to %s: %v", name, err)
+		}
+		note("ends " + name)
+		return nil
+	}, key)
+	eventually(t, "the other lane ends", func() bool { return count("ends", other) == 1 })
+	time.Sleep(200 * time.Millisecond)
+	mu.Lock()
+	if len(seen) != 3 {
+		t.Fatalf("seen %v", seen)
+	}
+	mu.Unlock()
+	if count("begins", first) != 1 || count("ends", first) != 0 {
+		t.Fatalf("the first: %v", seen)
+	}
+	close(open)
+	eventually(t, "all end", func() bool { mu.Lock(); defer mu.Unlock(); return len(seen) == 6 })
+	if !strings.HasPrefix(seen[3], "ends "+first+"@") || !strings.HasPrefix(seen[4], "begins "+same+"@") {
+		t.Fatalf("order %v", seen)
+	}
+}
+
+func TestPolicyLaneIsTheTarget(t *testing.T) {
+	x := ready(t)
+	for _, fine := range [][2]string{{"f1", "r1"}, {"f2", "r1"}, {"f3", "r2"}} {
+		x.fineCharged(fine[0], fine[1])
+	}
+	heldBack(t, x, blockOnFee, policies.OnBlockOnFee, policies.KeyBlockOnFee, "/fine/f1", "/fine/f2", "/fine/f3")
+}
+
+func TestMintingPolicyLaneIsTheSource(t *testing.T) {
+	x := ready(t)
+	for _, id := range []string{"t1", "t1", "t2"} {
+		x.cataloged(id)
+	}
+	heldBack(t, x, stockFirstCopy, policies.OnStockFirstCopy, policies.KeyStockFirstCopy, "/title/t1", "/title/t1", "/title/t2")
+	if copies := x.ofType("library.copy.copy-added"); len(copies) != 3 {
+		t.Fatalf("%d copies", len(copies))
+	}
+}
+
+func TestThreeLostRacesAnswerConflict(t *testing.T) {
+	x := ready(t)
+	x.put("/copy/c1", "library.copy.copy-added", copyOfT1())
+	var mu sync.Mutex
+	var tries []time.Time
+	var inside atomic.Bool
+	esdm.SetAppendBegins(func(subject string) {
+		if inside.Swap(true) {
+			return
+		}
+		defer inside.Store(false)
+		mu.Lock()
+		tries = append(tries, time.Now())
+		mu.Unlock()
+		x.put(subject, "library.copy.copy-added", copyOfT1())
+	})
+	t.Cleanup(func() { esdm.SetAppendBegins(nil) })
+	answer := x.post("/circulation/withdraw-copy", map[string]any{"id": "c1", "reason": "worn"})
+	body := answer.json()
+	if answer.status != 409 || body["message"] != "withdraw-copy lost 3 concurrent writes" {
+		t.Fatalf("answer %s", answer)
+	}
+	if details := fmt.Sprint(body["details"]); details != "map[command:withdraw-copy errorCode:CONCURRENCY_CONFLICT]" {
+		t.Fatalf("details %s", details)
+	}
+	esdm.SetAppendBegins(nil)
+	if len(tries) != 3 {
+		t.Fatalf("%d tries", len(tries))
+	}
+	if tries[1].Sub(tries[0]) < 5*time.Millisecond || tries[2].Sub(tries[1]) < 10*time.Millisecond {
+		t.Fatalf("pauses %v, %v", tries[1].Sub(tries[0]), tries[2].Sub(tries[1]))
+	}
+	if withdrawn := x.ofType("library.copy.copy-withdrawn"); len(withdrawn) != 0 {
+		t.Fatalf("%d stored", len(withdrawn))
+	}
+}
+
+func TestLongerIdOfBeforeStillWorks(t *testing.T) {
+	x := ready(t)
+	id := strings.Repeat("o", 300)
+	x.fineCharged(id, "r1")
+	if paid := x.post("/fines/pay-fine", map[string]any{"id": id, "paidOn": "2026-01-01"}); paid.status != 200 {
+		t.Fatalf("pay-fine: %s", paid)
+	}
+	var stored []string
+	for _, e := range x.events() {
+		stored = append(stored, e.Type+" "+e.Subject)
+	}
+	want := []string{"library.fine.fine-charged /fine/" + id, "library.fine.fine-paid /fine/" + id}
+	if !slices.Equal(stored, want) {
+		t.Fatalf("stored %v", stored)
+	}
+}
+
+func TestAliveReadsTheHeartbeat(t *testing.T) {
+	x := ready(t)
+	beat := heartbeat(t, time.Second)
+	alive := func() int {
+		return runProcess(t, x.s, []string{"ops", "status", "--alive"}, "OPS_HEARTBEAT="+beat).code
+	}
+	if code := alive(); code != 0 {
+		t.Fatalf("alive: %d", code)
+	}
+	x.a.registry.Register("titles_1")
+	x.a.registry.Halt("titles_1", esdm.EventSlot("1", "t"), "x", 3)
+	if code, status := alive(), x.ops("status").code; code != 0 || status != 1 {
+		t.Fatalf("with a halt: alive %d, status %d", code, status)
+	}
+	writeBeat(t, beat, 31*time.Second)
+	if code := alive(); code != 1 {
+		t.Fatalf("an old beat: %d", code)
+	}
+	if err := os.Remove(beat); err != nil {
+		t.Fatal(err)
+	}
+	if code := alive(); code != 1 {
+		t.Fatalf("no beat: %d", code)
+	}
+}
+
+func TestUnreadableStatusIsError(t *testing.T) {
+	x := ready(t)
+	states := func(body map[string]any) string {
+		status, _ := body["status"].(map[string]any)
+		return fmt.Sprint(status["subscriptions"], " ", status["processes"])
+	}
+	if before := x.get("/health"); states(before.json()) != "OK OK" {
+		t.Fatalf("before: %s", before)
+	}
+	name := freshName("w")
+	watched := mongoClient(t, name).Database(x.s.mongoDB)
+	refuse(t, name, []string{"find", "aggregate"}, 100, 13)
+	refused := &app{store: x.a.store, read: x.a.read, registry: newRegistry(watched)}
+	after := serveOnce(router(refused), httptest.NewRequest(http.MethodGet, "/health", nil))
+	if after.status != 200 || states(after.json()) != "ERROR ERROR" {
+		t.Fatalf("after: %s", after)
+	}
+}
+
+func TestUnhandledEventMovesTheCursor(t *testing.T) {
+	x := ready(t)
+	x.put("/row/1", "test.row.a", map[string]any{})
+	x.put("/row/1", "test.row.b", "no object at all")
+	x.put("/row/1", "test.row.b", []any{"broken"})
+	last := x.head()
+	var mu sync.Mutex
+	var handled []string
+	row := "row"
+	x.runProjection(x.a.store, "titles_1", func(event esdm.StoredEvent) error {
+		mu.Lock()
+		handled = append(handled, event.Type)
+		mu.Unlock()
+		return nil
+	}, func(event esdm.StoredEvent) *string {
+		if event.Type == "test.row.a" {
+			return &row
+		}
+		return nil
+	})
+	eventually(t, "the cursor", func() bool { return samePlace(x.cursor("titles_1"), last) })
+	mu.Lock()
+	if !slices.Equal(handled, []string{"test.row.a"}) {
+		t.Fatalf("handled %v", handled)
+	}
+	mu.Unlock()
+	listed, _ := x.get("/health/subscriptions").json()["subscriptions"].([]any)
+	for _, item := range listed {
+		s := item.(map[string]any)
+		if s["id"] == "titles_1" && (s["state"] != "running" || fmt.Sprint(s["attempts"]) != "0") {
+			t.Fatalf("titles_1: %v", s)
+		}
+	}
+}
+
+func TestThreeRealReadFailuresHalt(t *testing.T) {
+	recordPauses(t)
+	x := ready(t)
+	for head := x.head(); head == nil || *head < 8; head = x.head() {
+		x.put("/row/1", "test.row.a", map[string]any{})
+	}
+	rows := x.db().Collection(esdm.Subscriptions)
+	record := func() bson.D { return x.subscription("titles_1") }
+	var mu sync.Mutex
+	var seen []string
+	handle := func(event esdm.StoredEvent) error {
+		mu.Lock()
+		seen = append(seen, event.ID)
+		mu.Unlock()
+		return nil
+	}
+	row := "row"
+	key := func(esdm.StoredEvent) *string { return &row }
+	refusing := refusingReads(t, x)
+	for _, start := range []struct {
+		position any
+		shown    string
+	}{{nil, "start"}, {int64(5), "5"}} {
+		update := bson.D{{Key: "$set", Value: bson.D{{Key: "position", Value: start.position}, {Key: "state", Value: "running"}}},
+			{Key: "$unset", Value: bson.D{{Key: "failures", Value: ""}}}}
+		if _, err := rows.UpdateOne(context.Background(), bson.D{{Key: "_id", Value: "titles_1"}}, update); err != nil {
+			t.Fatal(err)
+		}
+		run := x.runProjection(refusing, "titles_1", handle, key)
+		eventually(t, "a halt", func() bool { return esdm.Field(record(), "state") == "halted" })
+		run.stop()
+		halted := record()
+		attempts, _ := esdm.Integer(esdm.Field(halted, "attempts"))
+		if esdm.Field(halted, "event_id") != start.shown || esdm.Field(halted, "event_type") != "read-after" || attempts != 3 {
+			t.Fatalf("halt %v", halted)
+		}
+	}
+	healthy := readsAgain(t, x)
+	halted := record()
+	skipped := x.ops("skip", "titles_1", "5")
+	if skipped.code != 1 || skipped.json()["error"] != "WRONG_EVENT" {
+		t.Fatalf("skip: %d %s", skipped.code, skipped.out)
+	}
+	if fmt.Sprint(record()) != fmt.Sprint(halted) {
+		t.Fatalf("the skip changed %v", record())
+	}
+	x.runProjection(healthy, "titles_1", handle, key)
+	time.Sleep(300 * time.Millisecond)
+	mu.Lock()
+	if len(seen) != 0 {
+		t.Fatalf("handled behind the halt: %v", seen)
+	}
+	mu.Unlock()
+	if retried := x.ops("retry", "titles_1"); retried.code != 0 {
+		t.Fatalf("retry: %d %s", retried.code, retried.out)
+	}
+	last := x.head()
+	eventually(t, "the cursor", func() bool { return samePlace(x.cursor("titles_1"), last) })
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{"6", "7", "8"}
+	if esdm.Field(record(), "state") != "running" || !slices.Equal(seen, want) {
+		t.Fatalf("state %v, handled %v", esdm.Field(record(), "state"), seen)
+	}
+}
+
+func TestAppendsCarryTheirPrecondition(t *testing.T) {
+	x := starting(t)
+	ctx := context.Background()
+	put := func(subject string, guards []esdm.Precondition) error {
+		return x.a.store.Append(ctx, subject, []esdm.Written{{Type: "test.row.a", Payload: esdm.NewObject()}}, guards, "corr", nil)
+	}
+	if err := put("/row/1", nil); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := esdm.Load[any](ctx, x.a.store, "/row/1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := loaded.Token
+	if err := put("/row/1", nil); err != nil {
+		t.Fatal(err)
+	}
+	stale := esdm.UnchangedSince("/row/1", token)
+	for n, guards := range [][]esdm.Precondition{{stale}, {esdm.UnchangedSince("/row/1", "")}, {esdm.UnchangedSince("/row/2", ""), stale}} {
+		subject, at := "/row/1", "/preconditions/0"
+		if len(guards) == 2 {
+			subject, at = "/row/2", "/preconditions/1"
+		}
+		if onPostgres {
+			at = "/row/1"
+		}
+		var lost *esdm.PreconditionFailed
+		if err := put(subject, guards); !errors.As(err, &lost) || !strings.Contains(lost.Description, at) {
+			t.Fatalf("%d: %v", n, err)
+		}
+	}
+	if stored := len(x.events()); stored != 2 {
+		t.Fatalf("%d stored", stored)
+	}
+}
+
+// removedCommand is the command an update takes out of an outbox after it was sent: the string `outbox.id` of its filter.
+func removedCommand(part []byte) (string, bool) {
+	field := []byte("\x02outbox.id\x00")
+	at := bytes.Index(part, field)
+	if at < 0 || len(part) < at+len(field)+4 {
+		return "", false
+	}
+	at += len(field)
+	size := int(binary.LittleEndian.Uint32(part[at:]))
+	if size < 1 || len(part) < at+4+size {
+		return "", false
+	}
+	return string(part[at+4 : at+3+size]), true
+}
+
+func TestTwoWorkersTakeEffectOnce(t *testing.T) {
+	if os.Getenv("ESDM_FULL") == "" {
+		t.Skip("full tier: ESDM_FULL=1")
+	}
+	const loans = 40
+	const past = "2020-01-01T00:00:00.000Z"
+	x := ready(t)
+	var mailsMu sync.Mutex
+	var keys []string
+	mails := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mailsMu.Lock()
+		keys = append(keys, r.Header.Get("Idempotency-Key"))
+		mailsMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"id":"m"}`))
+	}))
+	t.Cleanup(mails.Close)
+	asked := func() int {
+		mailsMu.Lock()
+		defer mailsMu.Unlock()
+		return len(keys)
+	}
+	// A command stays in the outbox for two ticks after it was sent, so the other worker sends it too.
+	var sentMu sync.Mutex
+	sent := [2]map[string]bool{{}, {}}
+	var ticking [2]atomic.Bool
+	var workers []*runningApp
+	for n := range 2 {
+		mongo := newProxy(t, strings.TrimPrefix(mongoBase(), "mongodb://"))
+		mongo.delayBy(20 * time.Millisecond)
+		mongo.waitOnRule(2 * process.Tick)
+		mongo.setRule(func(fromApp bool, part []byte) string {
+			if fromApp && bytes.Contains(part, []byte("pm_loan_watch\x00")) {
+				ticking[n].Store(true)
+			}
+			id, ok := removedCommand(part)
+			if !fromApp || !ok {
+				return "pass"
+			}
+			sentMu.Lock()
+			sent[n][id] = true
+			sentMu.Unlock()
+			return "wait"
+		})
+		behind := x.s
+		behind.mongoURL = "mongodb://" + mongo.address() + "/?appName=" + x.s.mongoDB
+		workers = append(workers, startProcess(t, behind, nil, "APP_ROLE=worker", "MAILER_BASE_URL="+mails.URL, "MAILER_API_KEY=k"))
+	}
+	eventually(t, "both workers run the process manager", func() bool { return ticking[0].Load() && ticking[1].Load() }, 60*time.Second)
+	for n := range loans {
+		loan := map[string]any{"copyId": fmt.Sprintf("c%d", n), "readerId": fmt.Sprintf("r%d", n), "email": "a@b.example", "title": "T",
+			"remindAt": past, "dueAt": past}
+		if answer := x.post("/circulation/open-loan", loan); answer.status != 200 {
+			t.Fatalf("open-loan %d: %s", n, answer)
+		}
+	}
+	of := func(ty string) int {
+		count := 0
+		for _, event := range x.events() {
+			if strings.HasSuffix(event.Type, ty) {
+				count++
+			}
+		}
+		return count
+	}
+	eventually(t, "every fine and every mail", func() bool { return of("fine-charged") >= loans && asked() >= loans }, 120*time.Second)
+	time.Sleep(3 * time.Second)
+	if got := [3]int{of("borrower-reminded"), of("loan-overdue"), of("fine-charged")}; got != [3]int{loans, loans, loans} {
+		t.Fatalf("reminded, overdue, fined: %v", got)
+	}
+	sentMu.Lock()
+	both := 0
+	for id := range sent[0] {
+		if sent[1][id] {
+			both++
+		}
+	}
+	sentMu.Unlock()
+	if both < 10 {
+		t.Fatalf("both workers sent only %d of the commands", both)
+	}
+	health := x.get("/health").json()
+	if fmt.Sprint(health["haltedSubscriptions"]) != "[]" || fmt.Sprint(health["haltedProcesses"]) != "[]" {
+		t.Fatalf("halted: %v %v", health["haltedSubscriptions"], health["haltedProcesses"])
+	}
+	mailsMu.Lock()
+	different := map[string]bool{}
+	for _, key := range keys {
+		different[key] = true
+	}
+	calls := len(keys)
+	mailsMu.Unlock()
+	if len(different) != loans || calls > 2*loans {
+		t.Fatalf("%d keys, %d calls", len(different), calls)
+	}
+	for _, w := range workers {
+		if w.ended() {
+			t.Fatalf("a worker ended: %s", w.text())
+		}
+	}
+}
+
+func TestWorkerThatStandsStillEndsItself(t *testing.T) {
+	if os.Getenv("ESDM_FULL") == "" {
+		t.Skip("full tier: ESDM_FULL=1")
+	}
+	const inside = "ESDM_STANDS_STILL_INSIDE"
+	if os.Getenv(inside) != "" {
+		x := starting(t)
+		b := startBeats(x.db(), t.TempDir()+"/beat", x.a.registry.Turn)
+		defer b.stop()
+		tasks, refused := worker(context.Background(), x.a)
+		if refused != nil {
+			t.Fatal(refused.message)
+		}
+		go worked(tasks, x.a.registry.Stopping())
+		time.Sleep(3 * time.Second)
+		fmt.Fprintln(os.Stderr, "the loop begins")
+		// Every feed takes this lock, so each of them stands still at its next event; the scheduler itself never does.
+		x.a.registry.HoldForEver()
+		select {}
+	}
+	command := exec.Command(os.Args[0], "-test.run", "^TestWorkerThatStandsStillEndsItself$", "-test.count=1", "-test.v")
+	command.Env = append(os.Environ(), inside+"=1")
+	var out bytes.Buffer
+	command.Stdout, command.Stderr = &out, &out
+	from := time.Now()
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		_ = command.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(120 * time.Second):
+		_ = command.Process.Kill()
+		<-done
+		t.Fatalf("no end within 120 s: %s", out.String())
+	}
+	took, text := time.Since(from), out.String()
+	if code := command.ProcessState.ExitCode(); code != 1 {
+		t.Fatalf("exit %d: %s", code, text)
+	}
+	if !strings.Contains(text, "the loop begins") || !strings.Contains(text, "stood still") || took < 28*time.Second || took > 93*time.Second {
+		t.Fatalf("%s: %s", took, text)
+	}
+}

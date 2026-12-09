@@ -1,0 +1,150 @@
+package policies
+
+import (
+	"context"
+	"net"
+	"net/url"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+
+	"__MODULE__/esdm"
+)
+
+// limRecorder is a proxy in front of EventSourcingDB that keeps every byte the app sends; it gives the URL through it.
+func limRecorder(t *testing.T, target string) (string, func() string) {
+	t.Helper()
+	parsed, err := url.Parse(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	var mu sync.Mutex
+	var sent strings.Builder
+	host := parsed.Host
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				upstream, err := net.Dial("tcp", host)
+				if err != nil {
+					return
+				}
+				defer upstream.Close()
+				go func() {
+					defer upstream.Close()
+					defer conn.Close()
+					buf := make([]byte, 64*1024)
+					for {
+						n, err := conn.Read(buf)
+						if n > 0 {
+							mu.Lock()
+							sent.Write(buf[:n])
+							mu.Unlock()
+							if _, err := upstream.Write(buf[:n]); err != nil {
+								return
+							}
+						}
+						if err != nil {
+							return
+						}
+					}
+				}()
+				buf := make([]byte, 64*1024)
+				for {
+					n, err := upstream.Read(buf)
+					if n > 0 {
+						if _, err := conn.Write(buf[:n]); err != nil {
+							return
+						}
+					}
+					if err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	parsed.Host = listener.Addr().String()
+	return parsed.String(), func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return sent.String()
+	}
+}
+
+func TestEachCommandIsOneWriteRequest(t *testing.T) {
+	ctx := context.Background()
+	store := testStore(t)
+	db := readStore(t)
+	if err := esdm.Ensure(ctx, db, store, stock, "", esdm.End); err != nil {
+		t.Fatal(err)
+	}
+	first, second := unique("t"), unique("u")
+	for _, id := range []string{first, first, first, second, second} {
+		put(t, store, "library.title.title-cataloged", "/title/"+id, title(id))
+	}
+	proxied, sent := limRecorder(t, os.Getenv("ESDM_IT_ESDB_URL"))
+	through, err := esdm.NewStore(proxied, os.Getenv("ESDM_IT_ESDB_TOKEN"), "https://it")
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry := esdm.NewRegistry(db, []string{stock}, nil)
+	ran := make(chan struct{})
+	go func() {
+		defer close(ran)
+		esdm.RunProjection(registry, through, stock, func(event esdm.StoredEvent) error {
+			return OnStockFirstCopy(context.Background(), through, event)
+		}, KeyStockFirstCopy)
+	}()
+	defer func() { registry.Stopping().End(); <-ran }()
+	copies := func(titleID string) []esdm.StoredEvent {
+		events, err := store.Events(ctx, "/copy", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []esdm.StoredEvent
+		for _, e := range events {
+			if e.Type == "library.copy.copy-added" && e.PayloadObject().At("titleId") == titleID {
+				out = append(out, e)
+			}
+		}
+		return out
+	}
+	eventually(t, "five copies", func() bool { return len(copies(first))+len(copies(second)) == 5 })
+	requests := sent()
+	writes := 0
+	for _, line := range strings.Split(requests, "\n") {
+		if strings.Contains(line, "write-events") {
+			writes++
+		}
+	}
+	if commands := strings.Count(requests, `"type":"library.copy.copy-added"`); writes != 5 || commands != 5 {
+		t.Fatalf("%d write requests with %d commands", writes, commands)
+	}
+	for _, id := range []string{first, second} {
+		var causes []int64
+		for _, e := range copies(id) {
+			parts := strings.Split(meta(e)[1], ":")
+			position, err := strconv.ParseInt(parts[len(parts)-2], 10, 64)
+			if err != nil {
+				t.Fatalf("the cause %q", meta(e)[1])
+			}
+			causes = append(causes, position)
+		}
+		if len(causes) < 2 || !slices.IsSorted(causes) {
+			t.Fatalf("the copies of %s come from %v", id, causes)
+		}
+	}
+}

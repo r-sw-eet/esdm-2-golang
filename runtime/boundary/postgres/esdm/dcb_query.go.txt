@@ -1,0 +1,26 @@
+package esdm
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+// Query is M1 `query`: the events of a boundary's clauses, oldest first. A value is a parameter, never query text.
+func (s *Store) Query(ctx context.Context, clauses []Clause) ([]StoredEvent, error) {
+	if len(clauses) == 0 {
+		return nil, nil
+	}
+	wanted := make([]string, len(clauses))
+	args := make([]any, 0, 2*len(clauses))
+	for i, c := range clauses {
+		data, err := json.Marshal(asStored(c.Data))
+		if err != nil {
+			return nil, err
+		}
+		wanted[i] = fmt.Sprintf("(type = $%d AND payload @> $%d::jsonb)", 2*i+1, 2*i+2)
+		args = append(args, c.Type, string(data))
+	}
+	return s.events(ctx, "SELECT "+columns+" FROM eventstore WHERE "+strings.Join(wanted, " OR ")+" ORDER BY id", args...)
+}

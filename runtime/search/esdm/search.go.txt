@@ -1,0 +1,1043 @@
+package esdm
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"math"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"unicode/utf8"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+)
+
+const (
+	exactShare  = 1.0
+	prefixShare = 0.5
+	typoShare   = 0.25
+	// halfShare is the share of a match on a second spelling, and of one through a cut verb prefix.
+	halfShare = 0.5
+	// oneDocumentRows are ranked rows that surely fit into one document of MongoDB (16 MB).
+	oneDocumentRows = 10_000
+)
+
+var verbPrefixes = []string{"be", "ge", "ver", "zer", "ent", "er", "miss"}
+
+// Weighted is a search field with its weight.
+type Weighted struct {
+	Field  string
+	Weight float64
+}
+
+// Synonym is one line of `search-synonyms`: a word and the words it also matches exactly, both ways.
+type Synonym struct {
+	Word   string
+	Others []string
+}
+
+// SearchSpec is how the words of a read model match (0009 section 1).
+type SearchSpec struct {
+	Fields []Weighted
+	// Prefix is the shortest query word that also matches a word start; 0 is off.
+	Prefix int
+	// Typos are the lengths from which 1 and 2 typos are allowed; Typos[0] 0 is off.
+	Typos          [2]int
+	SecondSpelling bool
+	Synonyms       []Synonym
+	Stemming       bool
+	// BranchFields are the fields whose words a cut verb prefix may leave; nil is off.
+	BranchFields []string
+	// Geo are the latitude and longitude fields, "" without a geo-point.
+	Geo [2]string
+}
+
+func (s *SearchSpec) normalize(word string) string {
+	if s.Stemming {
+		return Stem(word)
+	}
+	return word
+}
+
+// textsOfValue are the texts of a value: a text, or the texts of a list.
+func textsOfValue(value any) []string {
+	switch v := value.(type) {
+	case string:
+		return []string{v}
+	case []any:
+		var out []string
+		for _, item := range v {
+			if text, ok := item.(string); ok {
+				out = append(out, text)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// Index is M14 `reindex`: the words of a row and their second spellings, per search field and each once.
+func (s *SearchSpec) Index(row *Object) (words, second *Object) {
+	words, second = NewObject(), NewObject()
+	for _, f := range s.Fields {
+		lists := [2][]any{{}, {}}
+		known := [2]map[string]bool{{}, {}}
+		for _, text := range textsOfValue(row.At(f.Field)) {
+			for _, pair := range WordsWithSecond(text) {
+				for i, word := range pair {
+					if word == "" || i == 1 && !s.SecondSpelling {
+						continue
+					}
+					word = s.normalize(word)
+					if !known[i][word] {
+						known[i][word] = true
+						lists[i] = append(lists[i], word)
+					}
+				}
+			}
+		}
+		words.Set(f.Field, lists[0])
+		second.Set(f.Field, lists[1])
+	}
+	return words, second
+}
+
+// WordPaths are the hidden word lists a search reads: `_words` always, `_second` only when it is filled.
+func (s *SearchSpec) WordPaths() []string {
+	parts := []string{"_words"}
+	if s.SecondSpelling {
+		parts = append(parts, "_second")
+	}
+	var out []string
+	for _, part := range parts {
+		for _, f := range s.Fields {
+			out = append(out, part+"."+f.Field)
+		}
+	}
+	return out
+}
+
+// synonymMap is word to the words it also matches exactly, both directions of every line.
+func (s *SearchSpec) synonymMap() map[string]map[string]bool {
+	out := map[string]map[string]bool{}
+	fold := func(text string) (string, bool) {
+		words := Words(text)
+		if len(words) == 0 {
+			return "", false
+		}
+		return s.normalize(words[0]), true
+	}
+	add := func(a, b string) {
+		if out[a] == nil {
+			out[a] = map[string]bool{}
+		}
+		out[a][b] = true
+	}
+	for _, line := range s.Synonyms {
+		a, ok := fold(line.Word)
+		if !ok {
+			continue
+		}
+		for _, target := range line.Others {
+			if b, ok := fold(target); ok {
+				add(a, b)
+				add(b, a)
+			}
+		}
+	}
+	return out
+}
+
+// factor is the match of a query word on a stored word: 1 exact, 1/2 prefix, 1/4 typo, 0 none.
+func (s *SearchSpec) factor(word, stored string) float64 {
+	if word == stored {
+		return exactShare
+	}
+	length := utf8.RuneCountInString(word)
+	if s.Prefix > 0 && length >= s.Prefix && strings.HasPrefix(stored, word) {
+		return prefixShare
+	}
+	allowed := 0
+	switch {
+	case s.Typos[0] == 0:
+		return 0
+	case length >= s.Typos[1]:
+		allowed = 2
+	case length >= s.Typos[0]:
+		allowed = 1
+	default:
+		return 0
+	}
+	if OSADistance(word, stored, allowed) <= allowed {
+		return typoShare
+	}
+	return 0
+}
+
+// FactorLimit is the word factors kept: a factor depends only on the settings, the query word and the stored word, and
+// both recur.
+const FactorLimit = 200_000
+
+var factors = NewFactors(FactorLimit)
+
+type factorKey struct {
+	spec *SearchSpec
+	word string
+}
+
+// Factors is a memo of word factors bounded by the pairs of words it holds: cleared whole when full.
+type Factors struct {
+	mu    sync.Mutex
+	limit int
+	pairs int
+	known map[factorKey]map[string]float64
+}
+
+func NewFactors(limit int) *Factors {
+	return &Factors{limit: limit, known: map[factorKey]map[string]float64{}}
+}
+
+// Len is the pairs of words the memo holds.
+func (f *Factors) Len() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.pairs
+}
+
+// Earned are the stored words a query word matches at all, each with its factor; a synonym counts as the word itself.
+func (f *Factors) Earned(spec *SearchSpec, word string, synonyms, stored map[string]bool) map[string]float64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := factorKey{spec, word}
+	earned := map[string]float64{}
+	for other := range stored {
+		factor, known := f.known[key][other]
+		if !known {
+			if f.pairs >= f.limit {
+				clear(f.known)
+				f.pairs = 0
+			}
+			factor = spec.factor(word, other)
+			if synonyms[other] {
+				factor = exactShare
+			}
+			if f.known[key] == nil {
+				f.known[key] = map[string]float64{}
+			}
+			f.known[key][other] = factor
+			f.pairs++
+		}
+		if factor > 0 {
+			earned[other] = factor
+		}
+	}
+	return earned
+}
+
+// QueryWord is one word of `q`: the stored words it matches with the factor of each, and its share of their points.
+type QueryWord struct {
+	share float64
+	earns map[string]float64
+}
+
+// QueryWords are the words of `q`, each once. One that no row stores may lose a verb prefix that leaves a word of the
+// branch fields.
+func (s *SearchSpec) QueryWords(q string, stored, branch map[string]bool) []QueryWord {
+	synonyms := s.synonymMap()
+	seen := map[string]bool{}
+	var out []QueryWord
+	for _, word := range Words(q) {
+		word = s.normalize(word)
+		if seen[word] {
+			continue
+		}
+		seen[word] = true
+		share := 1.0
+		if s.BranchFields != nil && !stored[word] {
+			for _, prefix := range verbPrefixes {
+				if rest, cut := strings.CutPrefix(word, prefix); cut && branch[rest] {
+					word, share = rest, halfShare
+					break
+				}
+			}
+		}
+		out = append(out, QueryWord{share: share, earns: factors.Earned(s, word, synonyms[word], stored)})
+	}
+	return out
+}
+
+// WordFilter is the filter of the rows every word has a match in, as `$in` over the word lists: exactly the rows hit
+// admits.
+func (s *SearchSpec) WordFilter(words []QueryWord) *Object {
+	paths := s.WordPaths()
+	var parts []any
+	for _, word := range words {
+		matching := make([]any, 0, len(word.earns))
+		for w := range word.earns {
+			matching = append(matching, w)
+		}
+		slices.SortFunc(matching, func(a, b any) int { return strings.Compare(a.(string), b.(string)) })
+		var either []any
+		for _, path := range paths {
+			either = append(either, NewObject(path, NewObject("$in", matching)))
+		}
+		parts = append(parts, NewObject("$or", either))
+	}
+	if len(parts) == 1 {
+		return parts[0].(*Object)
+	}
+	return NewObject("$and", parts)
+}
+
+// searchHit is the score of a row and the search fields its words matched in.
+type searchHit struct {
+	score   float64
+	matched []bool
+}
+
+func storedWordList(row *Object, part, field string) []any {
+	lists, _ := row.At(part).(*Object)
+	words, _ := lists.At(field).([]any)
+	return words
+}
+
+// hit scores a stored row against the words; false when a word matches in no search field.
+func (s *SearchSpec) hit(row *Object, words []QueryWord) (searchHit, bool) {
+	out := searchHit{matched: make([]bool, len(s.Fields))}
+	for _, word := range words {
+		best := 0.0
+		for i, f := range s.Fields {
+			earned := func(part string) float64 {
+				most := 0.0
+				for _, w := range storedWordList(row, part, f.Field) {
+					if text, ok := w.(string); ok {
+						most = max(most, word.earns[text])
+					}
+				}
+				return most
+			}
+			here := max(earned("_words"), earned("_second")*halfShare)
+			out.matched[i] = out.matched[i] || here > 0
+			best = max(best, here*f.Weight*word.share)
+		}
+		if best == 0 {
+			return searchHit{}, false
+		}
+		out.score += best
+	}
+	return out, true
+}
+
+// SearchPoint reads `near` as `<lat>,<lng>`, or refuses it with 400 (0009 section 6).
+func SearchPoint(query, near string) ([2]float64, *APIError) {
+	shape := BadParameter(query, "near", "near must be a point <lat>,<lng>", "INVALID_PARAMETER")
+	isDecimal := func(text string) bool {
+		text = strings.TrimPrefix(strings.TrimSpace(text), "-")
+		whole, fraction, dotted := strings.Cut(text, ".")
+		if !dotted {
+			fraction = "0"
+		}
+		onlyDigits := func(p string) bool {
+			return p != "" && !strings.ContainsFunc(p, func(c rune) bool { return c < '0' || c > '9' })
+		}
+		return onlyDigits(whole) && onlyDigits(fraction)
+	}
+	lat, lng, cut := strings.Cut(near, ",")
+	if !cut || !isDecimal(lat) || !isDecimal(lng) {
+		return [2]float64{}, shape
+	}
+	a, errA := strconv.ParseFloat(strings.TrimSpace(lat), 64)
+	b, errB := strconv.ParseFloat(strings.TrimSpace(lng), 64)
+	if errA != nil || errB != nil {
+		return [2]float64{}, shape
+	}
+	if a < -90 || a > 90 || b < -180 || b > 180 {
+		return [2]float64{}, BadParameter(query, "near", "near must lie within latitude -90 to 90 and longitude -180 to 180", "INVALID_PARAMETER")
+	}
+	return [2]float64{a, b}, nil
+}
+
+// SortKind tells a field of a sort value from the two values of 0009.
+type SortKind int
+
+const (
+	ByField SortKind = iota
+	ByRelevance
+	ByDistance
+)
+
+// SortKey is one field of a sort value, resolved by the generator.
+type SortKey struct {
+	Kind       SortKind
+	Field      string
+	Descending bool
+	// Text sorts by the sort copy, then by the bytes (0008 section 4).
+	Text bool
+}
+
+// storeOrder is the order of the store for a search without words, where every row scores alike.
+func storeOrder(keys []SortKey) *Object {
+	var fields []SortField
+	for _, key := range keys {
+		if key.Kind != ByField {
+			continue
+		}
+		direction := int64(1)
+		if key.Descending {
+			direction = -1
+		}
+		if key.Text {
+			fields = append(fields, SortField{Field: "_sort." + key.Field, Direction: direction})
+		}
+		fields = append(fields, SortField{Field: key.Field, Direction: direction})
+	}
+	return Order(fields...)
+}
+
+func numberValue(value any) (float64, bool) {
+	switch v := value.(type) {
+	case json.Number:
+		f, err := v.Float64()
+		return f, err == nil
+	case float64:
+		return v, true
+	}
+	return 0, false
+}
+
+// compareShown orders two values of a row: texts by bytes, numbers, booleans, null first; other pairs tie.
+func compareShown(a, b any) int {
+	switch {
+	case a == nil && b == nil:
+		return 0
+	case a == nil:
+		return -1
+	case b == nil:
+		return 1
+	}
+	if x, ok := numberValue(a); ok {
+		if y, ok := numberValue(b); ok {
+			return cmp.Compare(x, y)
+		}
+		return 0
+	}
+	switch x := a.(type) {
+	case string:
+		if y, ok := b.(string); ok {
+			return strings.Compare(x, y)
+		}
+	case bool:
+		if y, ok := b.(bool); ok {
+			return cmp.Compare(boolRank(x), boolRank(y))
+		}
+	}
+	return 0
+}
+
+func boolRank(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func compareOptional[T cmp.Ordered](a, b *T) int {
+	switch {
+	case a == nil && b == nil:
+		return 0
+	case a == nil:
+		return -1
+	case b == nil:
+		return 1
+	}
+	return cmp.Compare(*a, *b)
+}
+
+func keyText(value any) string {
+	if text, ok := value.(string); ok {
+		return text
+	}
+	return Text(value)
+}
+
+// scored is a row as it was scored, with what its order needs worked out once instead of per comparison.
+type scored struct {
+	id       any
+	row      *Object
+	hit      searchHit
+	distance *int64
+	copies   []*string
+}
+
+func (s *Search) scoredRow(doc bson.D, words []QueryWord, near *[2]float64) (scored, bool) {
+	row, _ := FromBSON(doc).(*Object)
+	spec := s.Derived.Search
+	hit, ok := spec.hit(row, words)
+	if !ok {
+		return scored{}, false
+	}
+	out := scored{id: Field(doc, "_id"), row: row, hit: hit, copies: make([]*string, len(s.Sort))}
+	if geo := spec.Geo; near != nil && geo[0] != "" {
+		lat, okLat := numberValue(row.At(geo[0]))
+		lng, okLng := numberValue(row.At(geo[1]))
+		if okLat && okLng {
+			d := DistanceM(near[0], near[1], lat, lng)
+			out.distance = &d
+		}
+	}
+	for i, key := range s.Sort {
+		if text, ok := row.At(key.Field).(string); ok && key.Kind == ByField && key.Text {
+			c := SortCopy(text)
+			out.copies[i] = &c
+		}
+	}
+	return out, true
+}
+
+func (s *Search) order(a, b *scored) int {
+	for i, key := range s.Sort {
+		var c int
+		switch key.Kind {
+		case ByRelevance:
+			c = cmp.Compare(b.hit.score, a.hit.score)
+		case ByDistance:
+			// A row without a point comes after all that have one.
+			c = cmp.Or(cmp.Compare(boolRank(a.distance == nil), boolRank(b.distance == nil)), compareOptional(a.distance, b.distance))
+		default:
+			c = cmp.Or(compareOptional(a.copies[i], b.copies[i]), compareShown(a.row.At(key.Field), b.row.At(key.Field)))
+			if key.Descending {
+				c = -c
+			}
+		}
+		if c != 0 {
+			return c
+		}
+	}
+	return strings.Compare(keyText(FromBSON(a.id)), keyText(FromBSON(b.id)))
+}
+
+// Search is a query over a search index as the generated handler states it (0009).
+type Search struct {
+	Query   string
+	Derived *Derived
+	Params  *Object
+	Filters []Filter
+	Facets  []string
+	Sort    []SortKey
+}
+
+// found is the page in order with what each row scored, the total, and the facet counts as they were scored.
+type found struct {
+	page   []scored
+	total  int64
+	facets []map[string]int64
+}
+
+// storeCalls counts the calls of the read store a search makes; afterScoring runs between the scoring and the read of
+// the page. Both are for the tests.
+var (
+	storeCalls   atomic.Int64
+	afterScoring func()
+)
+
+// Run is M14 `run`: `{ items, total }`, plus `facets` and `hits` (0009 section 7).
+func (s *Search) Run(ctx context.Context, db *mongo.Database) (*Object, *APIError) {
+	var near *[2]float64
+	if text, ok := s.Params.At("near").(string); ok {
+		point, refused := SearchPoint(s.Query, text)
+		if refused != nil {
+			return nil, refused
+		}
+		near = &point
+	}
+	// Refused before the store is asked anything.
+	if near == nil && slices.ContainsFunc(s.Sort, func(k SortKey) bool { return k.Kind == ByDistance }) {
+		return nil, BadParameter(s.Query, "near", "sort by distance needs near", "INVALID_PARAMETER")
+	}
+	answer, err := s.run(ctx, db, near)
+	if err != nil {
+		return nil, ReadModelError(err)
+	}
+	return answer, nil
+}
+
+func (s *Search) run(ctx context.Context, db *mongo.Database, near *[2]float64) (*Object, error) {
+	filter := Combined(s.Filters, "")
+	q, _ := s.Params.At("q").(string)
+	if strings.TrimSpace(q) == "" {
+		if near == nil {
+			return s.listed(ctx, db, filter)
+		}
+		f, err := s.around(ctx, db, filter, *near)
+		if err != nil {
+			return nil, err
+		}
+		return s.answer(ctx, db, filter, f, true)
+	}
+	var stored map[string]bool
+	reads := []func() error{func() (err error) {
+		stored, err = storedWords(ctx, db, s.Derived.Model)
+		return err
+	}}
+	lists := make([]map[string]bool, len(s.Derived.Search.BranchFields))
+	for i, field := range s.Derived.Search.BranchFields {
+		reads = append(reads, func() (err error) {
+			storeCalls.Add(1)
+			lists[i], err = Distinct(ctx, s.Derived.Model.Rows(db), "_words."+field)
+			return err
+		})
+	}
+	if err := together(reads...); err != nil {
+		return nil, err
+	}
+	branch := map[string]bool{}
+	for _, words := range lists {
+		for word := range words {
+			branch[word] = true
+		}
+	}
+	words := s.Derived.Search.QueryWords(q, stored, branch)
+	hits := near != nil || len(words) > 0
+	if len(words) == 0 || slices.ContainsFunc(words, func(w QueryWord) bool { return len(w.earns) == 0 }) {
+		return s.answer(ctx, db, filter, found{facets: make([]map[string]int64, len(s.Facets))}, hits)
+	}
+	admitted := s.Derived.Search.WordFilter(words)
+	f, err := s.scored(ctx, db, filter, admitted, words, near)
+	if err != nil {
+		return nil, err
+	}
+	return s.answer(ctx, db, bothFilters(admitted, filter), f, hits)
+}
+
+// together runs reads that do not need each other at once; the first error in their order is the answer.
+func together(reads ...func() error) error {
+	errs := make([]error, len(reads))
+	var running sync.WaitGroup
+	for i, read := range reads {
+		running.Go(func() { errs[i] = read() })
+	}
+	running.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// bothFilters is the filter of the rows two filters admit.
+func bothFilters(a, b *Object) *Object {
+	switch {
+	case a.Len() == 0:
+		return b
+	case b.Len() == 0:
+		return a
+	}
+	return NewObject("$and", []any{a, b})
+}
+
+// slim is what scoring, order and facets read of a candidate; the rows of the page are read whole afterwards.
+func (s *Search) slim(fields []string, words []QueryWord) bson.D {
+	projection := bson.D{}
+	for _, field := range fields {
+		if !slices.ContainsFunc(projection, func(e bson.E) bool { return e.Key == field }) {
+			projection = append(projection, bson.E{Key: field, Value: 1})
+		}
+	}
+	projection = append(projection, bson.E{Key: "_id", Value: 1})
+	if len(words) == 0 {
+		return projection
+	}
+	// A stored word that earns nothing adds nothing to a score, so it stays in the store.
+	seen := map[string]bool{}
+	wanted := bson.A{}
+	for _, word := range words {
+		for w := range word.earns {
+			if !seen[w] {
+				seen[w] = true
+				wanted = append(wanted, w)
+			}
+		}
+	}
+	slices.SortFunc(wanted, func(a, b any) int { return strings.Compare(a.(string), b.(string)) })
+	for _, part := range []string{"_words", "_second"} {
+		lists := bson.D{}
+		for _, f := range s.Derived.Search.Fields {
+			input := bson.D{{Key: "$ifNull", Value: bson.A{"$" + part + "." + f.Field, bson.A{}}}}
+			kept := bson.D{{Key: "$filter", Value: bson.D{{Key: "input", Value: input}, {Key: "cond", Value: bson.D{{Key: "$in", Value: bson.A{"$$this", wanted}}}}}}}
+			lists = append(lists, bson.E{Key: f.Field, Value: kept})
+		}
+		projection = append(projection, bson.E{Key: part, Value: lists})
+	}
+	return projection
+}
+
+// fieldsOf are the fields of a candidate beside its words: the sort fields, the position for `near`, the facets.
+func (s *Search) fieldsOf(near bool, facets []string) []string {
+	var fields []string
+	for _, key := range s.Sort {
+		if key.Kind == ByField {
+			fields = append(fields, key.Field)
+		}
+	}
+	if geo := s.Derived.Search.Geo; near && geo[0] != "" {
+		fields = append(fields, geo[0], geo[1])
+	}
+	return append(fields, facets...)
+}
+
+// storeDistance is a distance in meters from `near` as a store expression, unrounded and within a meter of DistanceM;
+// without end for a row that has no point.
+func storeDistance(near [2]float64, geo [2]string) bson.D {
+	rad := math.Pi / 180
+	half := func(field string, from float64) bson.D {
+		return bson.D{{Key: "$sin", Value: bson.D{{Key: "$divide", Value: bson.A{bson.D{{Key: "$multiply", Value: bson.A{bson.D{{Key: "$subtract", Value: bson.A{"$" + field, from}}}, rad}}}, 2.0}}}}}
+	}
+	a := bson.D{{Key: "$add", Value: bson.A{
+		bson.D{{Key: "$pow", Value: bson.A{half(geo[0], near[0]), 2.0}}},
+		bson.D{{Key: "$multiply", Value: bson.A{math.Cos(near[0] * rad), bson.D{{Key: "$cos", Value: bson.D{{Key: "$multiply", Value: bson.A{"$" + geo[0], rad}}}}}, bson.D{{Key: "$pow", Value: bson.A{half(geo[1], near[1]), 2.0}}}}}},
+	}}}
+	meters := bson.D{{Key: "$multiply", Value: bson.A{2.0 * 6_371_000.0, bson.D{{Key: "$asin", Value: bson.D{{Key: "$sqrt", Value: bson.D{{Key: "$min", Value: bson.A{1.0, a}}}}}}}}}}
+	point := bson.D{{Key: "$and", Value: bson.A{bson.D{{Key: "$isNumber", Value: "$" + geo[0]}}, bson.D{{Key: "$isNumber", Value: "$" + geo[1]}}}}}
+	return bson.D{{Key: "$cond", Value: bson.A{point, meters, math.Inf(1)}}}
+}
+
+// ranked are the nearest rows up to limit and how many there are at all, from one read.
+func ranked(ctx context.Context, rows *mongo.Collection, filter, projection, distance bson.D, limit int64) ([]bson.D, int64, error) {
+	measured := bson.D{{Key: "$addFields", Value: bson.D{{Key: "_reach", Value: distance}}}}
+	order := bson.D{{Key: "_reach", Value: 1}, {Key: "_id", Value: 1}}
+	storeCalls.Add(1)
+	if limit <= oneDocumentRows {
+		nearest := bson.A{measured, bson.D{{Key: "$sort", Value: order}}, bson.D{{Key: "$limit", Value: count(limit)}}, bson.D{{Key: "$project", Value: projection}}}
+		both := bson.D{{Key: "$facet", Value: bson.D{{Key: "ranked", Value: nearest}, {Key: "total", Value: bson.A{bson.D{{Key: "$count", Value: "n"}}}}}}}
+		each := bson.D{{Key: "$unwind", Value: bson.D{{Key: "path", Value: "$ranked"}, {Key: "preserveNullAndEmptyArrays", Value: true}}}}
+		answer, err := aggregated(ctx, rows, mongo.Pipeline{{{Key: "$match", Value: filter}}, both, each})
+		if err != nil {
+			return nil, 0, err
+		}
+		found, total := split(answer, "ranked")
+		return found, total, nil
+	}
+	// Every row carries the count, since a list of this length does not fit into one document.
+	total := bson.D{{Key: "$count", Value: bson.D{}}, {Key: "window", Value: bson.D{{Key: "documents", Value: bson.A{"unbounded", "unbounded"}}}}}
+	found, err := aggregated(ctx, rows, mongo.Pipeline{
+		{{Key: "$match", Value: filter}},
+		measured,
+		{{Key: "$project", Value: projection}},
+		{{Key: "$setWindowFields", Value: bson.D{{Key: "sortBy", Value: order}, {Key: "output", Value: bson.D{{Key: "_total", Value: total}}}}}},
+		{{Key: "$limit", Value: count(limit)}},
+	})
+	if err != nil || len(found) == 0 {
+		return found, 0, err
+	}
+	n, _ := Integer(Field(found[0], "_total"))
+	return found, n, nil
+}
+
+// nearest are the rows of a search without words that can reach the page when the distance decides first, and the
+// total. The store ranks by a distance within a meter of ours, so every row within 2 m of the last one of the page comes
+// back.
+func nearest(ctx context.Context, rows *mongo.Collection, filter, projection, distance bson.D, reach int64) ([]bson.D, int64, error) {
+	projection = append(append(bson.D{}, projection...), bson.E{Key: "_reach", Value: 1})
+	reachOf := func(row bson.D) float64 {
+		if f, ok := Field(row, "_reach").(float64); ok {
+			return f
+		}
+		return math.Inf(1)
+	}
+	limit := reach + 32
+	for {
+		found, total, err := ranked(ctx, rows, filter, projection, distance, limit)
+		if err != nil {
+			return nil, 0, err
+		}
+		cut := math.Inf(1)
+		if last := max(reach, 1) - 1; last < int64(len(found)) {
+			cut = reachOf(found[last]) + 2
+		}
+		if int64(len(found)) < limit || len(found) > 0 && reachOf(found[len(found)-1]) > cut {
+			kept := found[:0]
+			for _, row := range found {
+				if reachOf(row) <= cut {
+					kept = append(kept, row)
+				}
+			}
+			return kept, total, nil
+		}
+		limit = min(limit*2, MaxRows)
+	}
+}
+
+// tally is, per value of a facet, the rows that hold it, each row once; only a text is a value.
+func tally(rows []*Object, facet string) map[string]int64 {
+	out := map[string]int64{}
+	for _, row := range rows {
+		seen := map[string]bool{}
+		for _, value := range textsOfValue(row.At(facet)) {
+			if !seen[value] {
+				seen[value] = true
+				out[value]++
+			}
+		}
+	}
+	return out
+}
+
+// tallyInStore is tally over every row the filter admits, counted in the store.
+func tallyInStore(ctx context.Context, rows *mongo.Collection, facet string, filter *Object) (map[string]int64, error) {
+	field := "$" + facet
+	values := bson.D{{Key: "$cond", Value: bson.A{bson.D{{Key: "$isArray", Value: bson.A{field}}}, bson.D{{Key: "$setUnion", Value: bson.A{field}}}, bson.A{field}}}}
+	storeCalls.Add(1)
+	groups, err := aggregated(ctx, rows, mongo.Pipeline{
+		{{Key: "$match", Value: Doc(filter)}},
+		{{Key: "$project", Value: bson.D{{Key: "_id", Value: 0}, {Key: "v", Value: values}}}},
+		{{Key: "$unwind", Value: "$v"}},
+		{{Key: "$match", Value: bson.D{{Key: "v", Value: bson.D{{Key: "$type", Value: "string"}}}}}},
+		{{Key: "$group", Value: bson.D{{Key: "_id", Value: "$v"}, {Key: "count", Value: bson.D{{Key: "$sum", Value: 1}}}}}},
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]int64{}
+	for _, group := range groups {
+		value, isText := Field(group, "_id").(string)
+		n, isNumber := Integer(Field(group, "count"))
+		if isText && isNumber {
+			out[value] = n
+		}
+	}
+	return out, nil
+}
+
+// facetList orders the counts by count, highest first, then by value in byte order.
+func facetList(counts map[string]int64) []any {
+	values := make([]string, 0, len(counts))
+	for value := range counts {
+		values = append(values, value)
+	}
+	slices.SortFunc(values, func(a, b string) int { return cmp.Or(cmp.Compare(counts[b], counts[a]), strings.Compare(a, b)) })
+	out := make([]any, len(values))
+	for i, value := range values {
+		out[i] = NewObject("value", value, "count", Number(counts[value]))
+	}
+	return out
+}
+
+// counted are the counts of every facet, read at once.
+func (s *Search) counted(ctx context.Context, db *mongo.Database) ([]map[string]int64, error) {
+	out := make([]map[string]int64, len(s.Facets))
+	reads := make([]func() error, len(s.Facets))
+	for i, facet := range s.Facets {
+		reads[i] = func() (err error) {
+			out[i], err = tallyInStore(ctx, s.Derived.Model.Rows(db), facet, Combined(s.Filters, facet))
+			return err
+		}
+	}
+	if err := together(reads...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// listed is a search without words and without a point: every row scores alike, so the store orders, pages and counts.
+func (s *Search) listed(ctx context.Context, db *mongo.Database, filter *Object) (*Object, error) {
+	size, before := Paging(s.Params)
+	var rows []*Object
+	var total int64
+	var facets []map[string]int64
+	err := together(func() (err error) {
+		storeCalls.Add(1)
+		rows, total, err = RowsOf(ctx, db, s.Derived.Model).Page(filter, storeOrder(s.Sort), size, before)
+		return err
+	}, func() (err error) {
+		facets, err = s.counted(ctx, db)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	items := make([]any, 0, len(rows))
+	for _, row := range rows {
+		items = append(items, Shown(s.Derived.Model.Columns, row))
+	}
+	out := NewObject("items", items, "total", Number(total))
+	s.addFacets(out, facets)
+	return out, nil
+}
+
+// around are the rows around a point, without words.
+func (s *Search) around(ctx context.Context, db *mongo.Database, filter *Object, near [2]float64) (found, error) {
+	size, before := Paging(s.Params)
+	projection := s.slim(s.fieldsOf(true, nil), nil)
+	leads := false
+	for _, key := range s.Sort {
+		if key.Kind != ByRelevance {
+			leads = key.Kind == ByDistance
+			break
+		}
+	}
+	collection := s.Derived.Model.Rows(db)
+	var rows []bson.D
+	var total int64
+	var facets []map[string]int64
+	err := together(func() (err error) {
+		if geo := s.Derived.Search.Geo; geo[0] != "" && leads {
+			reach := before + size
+			if reach < 0 || reach > MaxRows {
+				reach = MaxRows
+			}
+			rows, total, err = nearest(ctx, collection, Doc(filter), projection, storeDistance(near, geo), reach)
+			return err
+		}
+		storeCalls.Add(1)
+		rows, err = wholeRows(ctx, collection, Doc(filter), projection)
+		total = int64(len(rows))
+		return err
+	}, func() (err error) {
+		facets, err = s.counted(ctx, db)
+		return err
+	})
+	if err != nil {
+		return found{}, err
+	}
+	var all []scored
+	for _, doc := range rows {
+		if row, ok := s.scoredRow(doc, nil, &near); ok {
+			all = append(all, row)
+		}
+	}
+	return found{page: s.pageOf(all), total: total, facets: facets}, nil
+}
+
+func (s *Search) scored(ctx context.Context, db *mongo.Database, filter, admitted *Object, words []QueryWord, near *[2]float64) (found, error) {
+	collection := s.Derived.Model.Rows(db)
+	var rows []bson.D
+	reads := []func() error{func() (err error) {
+		storeCalls.Add(1)
+		rows, err = wholeRows(ctx, collection, Doc(bothFilters(admitted, filter)), s.slim(s.fieldsOf(near != nil, s.Facets), words))
+		return err
+	}}
+	// A facet ignores the filter on its own field, so one that has a filter reads its own rows.
+	owns := make([][]bson.D, len(s.Facets))
+	read := make([]bool, len(s.Facets))
+	for i, facet := range s.Facets {
+		if ownFilter := Combined(s.Filters, facet); !Same(ownFilter, filter) {
+			read[i] = true
+			reads = append(reads, func() (err error) {
+				storeCalls.Add(1)
+				owns[i], err = wholeRows(ctx, collection, Doc(bothFilters(admitted, ownFilter)), s.slim([]string{facet}, words))
+				return err
+			})
+		}
+	}
+	if err := together(reads...); err != nil {
+		return found{}, err
+	}
+	hitRows := func(docs []bson.D) []*Object {
+		var out []*Object
+		for _, doc := range docs {
+			row, _ := FromBSON(doc).(*Object)
+			if _, ok := s.Derived.Search.hit(row, words); ok {
+				out = append(out, row)
+			}
+		}
+		return out
+	}
+	var facets []map[string]int64
+	for i, facet := range s.Facets {
+		own := rows
+		if read[i] {
+			own = owns[i]
+		}
+		facets = append(facets, tally(hitRows(own), facet))
+	}
+	var all []scored
+	for _, doc := range rows {
+		if row, ok := s.scoredRow(doc, words, near); ok {
+			all = append(all, row)
+		}
+	}
+	return found{page: s.pageOf(all), total: int64(len(all)), facets: facets}, nil
+}
+
+func (s *Search) pageOf(all []scored) []scored {
+	size, before := Paging(s.Params)
+	slices.SortStableFunc(all, func(a, b scored) int { return s.order(&a, &b) })
+	total := int64(len(all))
+	if before >= total {
+		return nil
+	}
+	return all[before:min(total, before+size)]
+}
+
+// answer reads the rows of the page whole. One that is gone by then, or that the filter and the words no longer let in,
+// leaves the page with its hit, while the total and the facets stay.
+func (s *Search) answer(ctx context.Context, db *mongo.Database, admits *Object, f found, hits bool) (*Object, error) {
+	if afterScoring != nil {
+		afterScoring()
+	}
+	whole := map[string]*Object{}
+	if len(f.page) > 0 {
+		ids := make([]any, 0, len(f.page))
+		for _, row := range f.page {
+			ids = append(ids, FromBSON(row.id))
+		}
+		columns := bson.D{}
+		for _, column := range s.Derived.Model.Columns {
+			columns = append(columns, bson.E{Key: column, Value: 1})
+		}
+		storeCalls.Add(1)
+		docs, err := wholeRows(ctx, s.Derived.Model.Rows(db), Doc(bothFilters(NewObject("_id", NewObject("$in", ids)), admits)), columns)
+		if err != nil {
+			return nil, err
+		}
+		for _, doc := range docs {
+			whole[keyText(FromBSON(Field(doc, "_id")))] = FromBSON(doc).(*Object)
+		}
+	}
+	items, beside := []any{}, []any{}
+	for i := range f.page {
+		stored, ok := whole[keyText(FromBSON(f.page[i].id))]
+		if !ok {
+			continue
+		}
+		items = append(items, Shown(s.Derived.Model.Columns, stored))
+		beside = append(beside, s.beside(&f.page[i]))
+	}
+	out := NewObject("items", items, "total", Number(f.total))
+	s.addFacets(out, f.facets)
+	if hits {
+		out.Set("hits", beside)
+	}
+	return out, nil
+}
+
+// beside is the hit that stands beside a row of the page.
+func (s *Search) beside(row *scored) *Object {
+	matched := []any{}
+	for i, f := range s.Derived.Search.Fields {
+		if row.hit.matched[i] {
+			matched = append(matched, f.Field)
+		}
+	}
+	out := NewObject("matchedIn", matched)
+	if row.distance != nil {
+		out.Set("distance", Number(*row.distance))
+	}
+	return out
+}
+
+func (s *Search) addFacets(out *Object, counts []map[string]int64) {
+	if len(s.Facets) == 0 {
+		return
+	}
+	facets := NewObject()
+	for i, facet := range s.Facets {
+		facets.Set(facet, facetList(counts[i]))
+	}
+	out.Set("facets", facets)
+}

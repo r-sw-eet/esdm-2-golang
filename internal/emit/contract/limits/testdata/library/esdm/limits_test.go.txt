@@ -1,0 +1,216 @@
+package esdm
+
+import (
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+)
+
+// The kinds of a failure, the stored states of a subscription, the cursor writes, the bounds of a subscription and the
+// memos of the search, on the kit of the store tests.
+
+// limKinds are the names of the FailureKind constants in failure.go, in their order.
+func limKinds(t *testing.T) []string {
+	t.Helper()
+	file, err := parser.ParseFile(token.NewFileSet(), "failure.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kinds []string
+	for _, decl := range file.Decls {
+		block, ok := decl.(*ast.GenDecl)
+		if !ok || block.Tok != token.CONST {
+			continue
+		}
+		typed := false
+		for _, spec := range block.Specs {
+			value := spec.(*ast.ValueSpec)
+			if ident, ok := value.Type.(*ast.Ident); ok {
+				typed = ident.Name == "FailureKind"
+			}
+			if typed {
+				for _, name := range value.Names {
+					kinds = append(kinds, strings.ToLower(name.Name))
+				}
+			}
+		}
+	}
+	return kinds
+}
+
+func limState(r *kitRun) any {
+	return Field(r.row(), "state")
+}
+
+func TestKindsAndStatesAreTheFamilyNames(t *testing.T) {
+	kitPauses(t)
+	if kinds := limKinds(t); !slices.Equal(kinds, []string{"transient", "refusal", "fatal"}) || Transient != 0 || Refusal != 1 || Fatal != 2 {
+		t.Fatalf("the kinds %v", kinds)
+	}
+	if DeterministicAttempts != 3 {
+		t.Fatal(DeterministicAttempts)
+	}
+	running := runOf(t, newScripted(feed3(), nil), nil)
+	running.untilCursor(3)
+	retrying := runOf(t, newScripted(feed3(), map[int64][]does{2: {outage}}), nil)
+	halted := runOf(t, newScripted(feed3(), map[int64][]does{1: {fails}}), nil)
+	for want, run := range map[string]*kitRun{"running": running, "retrying": retrying, "halted": halted} {
+		kitEventually(t, "the stored state "+want, func() bool { return limState(run) == want })
+	}
+	// A state another generator stored is read as its own.
+	stored := bson.D{{Key: "state", Value: "halted"}, {Key: "event_id", Value: "1"}, {Key: "event_type", Value: "test.row.a"},
+		{Key: "error", Value: "boom"}, {Key: "attempts", Value: int64(3)}, {Key: "failures", Value: bson.D{{Key: "1", Value: int64(3)}}}}
+	before := newScripted(feed3(), nil)
+	other := runOf(t, before, stored)
+	time.Sleep(300 * time.Millisecond)
+	if state := other.status().At("state"); state != "halted" || len(before.started()) != 0 {
+		t.Fatalf("a stored halt reads as %v, and events %v ran", state, before.started())
+	}
+}
+
+func TestCursorIsSavedInBursts(t *testing.T) {
+	var events []fake
+	for position := int64(1); position <= 200; position++ {
+		events = append(events, fake{position, "a"})
+	}
+	run := runOf(t, newScripted(events, nil), nil)
+	run.untilCursor(200)
+	if writes := len(run.store.Taken("update")); writes >= 50 {
+		t.Fatalf("%d writes for 200 events", writes)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if cursor := run.cursor(); cursor == nil || *cursor != 200 {
+		t.Fatalf("the last stored cursor is %v", cursor)
+	}
+}
+
+func TestInFlightAndWindowAreBounded(t *testing.T) {
+	plan := map[int64][]does{}
+	for position := int64(1); position <= 40; position++ {
+		plan[position] = []does{held}
+	}
+	many := newScripted(limDistinct(40), plan)
+	runOf(t, many, nil)
+	defer close(many.release)
+	kitEventually(t, "16 handlers", func() bool { return len(many.started()) == InFlight })
+	time.Sleep(300 * time.Millisecond)
+	if started := len(many.started()); started != 16 {
+		t.Fatalf("%d handlers at once", started)
+	}
+
+	behind := newScripted(limDistinct(1201), map[int64][]does{1: {{kind: "passes", after: 3 * time.Second}}})
+	run := runOf(t, behind, nil)
+	kitEventually(t, "the window is full", func() bool { return len(behind.started()) >= WindowSize })
+	time.Sleep(300 * time.Millisecond)
+	if started, cursor := len(behind.started()), run.cursor(); started != 1025 || cursor != nil {
+		t.Fatalf("%d taken in, the cursor at %v", started, cursor)
+	}
+	run.untilCursor(1201)
+	if started := len(behind.started()); started != 1201 {
+		t.Fatalf("%d handled", started)
+	}
+}
+
+// limDistinct are events 1 to count, each on a key of its own.
+func limDistinct(count int) []fake {
+	events := make([]fake, count)
+	for n := range count {
+		events[n] = fake{int64(n + 1), fmt.Sprintf("k%d", n)}
+	}
+	return events
+}
+
+func TestMemosAreBoundedAndClearedWhole(t *testing.T) {
+	if FoldedLimit != 50_000 || FactorLimit != 200_000 {
+		t.Fatal(FoldedLimit, FactorLimit)
+	}
+	memo := NewMemo[string](3)
+	made := 0
+	ask := func(key string) string {
+		return memo.GetOr(key, func() string {
+			made++
+			return strings.ToUpper(key)
+		})
+	}
+	for _, key := range []string{"a", "b", "c", "a"} {
+		if ask(key) != strings.ToUpper(key) {
+			t.Fatal(key)
+		}
+	}
+	if memo.Len() != 3 || made != 3 {
+		t.Fatalf("%d entries, %d made", memo.Len(), made)
+	}
+	if ask("d") != "D" || memo.Len() != 1 {
+		t.Fatalf("not cleared whole: %d entries", memo.Len())
+	}
+	if ask("a") != "A" || memo.Len() != 2 || made != 5 {
+		t.Fatalf("%d entries, %d made", memo.Len(), made)
+	}
+	for _, text := range []string{"Straße 12", "Hammerwerk 007", "Hammerwerk 007", "Ölmühle"} {
+		plain := []string{}
+		for _, word := range Words(text) {
+			plain = append(plain, digitRuns(word))
+		}
+		if got := SortCopy(text); got != strings.Join(plain, " ") {
+			t.Fatalf("%q: %q", text, got)
+		}
+	}
+
+	factors := NewFactors(3)
+	spec := &SearchSpec{Fields: []Weighted{{"name", 1}}, Prefix: 3}
+	synonyms := map[string]bool{"hammerwerke": true}
+	earned := func(synonyms map[string]bool, stored string) (float64, bool) {
+		factor, ok := factors.Earned(spec, "hammerwerk", synonyms, map[string]bool{stored: true})[stored]
+		return factor, ok
+	}
+	plain, ok := earned(nil, "hammerwerke")
+	if !ok || plain != 0.5 || plain != spec.factor("hammerwerk", "hammerwerke") {
+		t.Fatalf("the factor %v %v", plain, ok)
+	}
+	// While the pair is in the memo nobody measures it again, so the synonym is not seen.
+	if again, _ := earned(synonyms, "hammerwerke"); again != plain {
+		t.Fatalf("measured again: %v", again)
+	}
+	for _, stored := range []string{"wort1", "wort2"} {
+		if _, ok := earned(nil, stored); ok {
+			t.Fatalf("%s earns", stored)
+		}
+	}
+	if factors.Len() != 3 {
+		t.Fatalf("%d pairs", factors.Len())
+	}
+	if _, ok := earned(nil, "wort3"); ok || factors.Len() != 1 {
+		t.Fatalf("not cleared whole: %d pairs", factors.Len())
+	}
+	if factor, _ := earned(synonyms, "hammerwerke"); factor != 1.0 || factors.Len() != 2 {
+		t.Fatalf("the synonym %v, %d pairs", factor, factors.Len())
+	}
+}
+
+// limJudged is the kind of a call's failure ("ok" without one) and how long the call took.
+func limJudged(call func() error) (string, time.Duration) {
+	began := time.Now()
+	err := call()
+	took := time.Since(began)
+	switch {
+	case err == nil:
+		return "ok", took
+	case Classify(err).IsTransient():
+		return "transient", took
+	}
+	return "counted: " + err.Error(), took
+}
+
+func limFailure(f *Failure) error {
+	if f == nil {
+		return nil
+	}
+	return f
+}

@@ -1,0 +1,38 @@
+package esdm
+
+// The vector store-time on the app's PostgreSQL store: each time is a row's recorded_on, read back as the newest event
+// and then as the process engine reads it. Copied in by internal/emit/contract/vectors.
+
+import (
+	"context"
+	"fmt"
+	"testing"
+	"time"
+)
+
+func TestVStoreTime(t *testing.T) {
+	cases := loadVectors(t, "store-time", "time")
+	store := liveStore(t)
+	for n, c := range cases {
+		// The column keeps microseconds; a client binds a time cut to them, as the driver of the app does.
+		written, err := time.Parse(time.RFC3339Nano, c.input.At("time").(string))
+		if err != nil {
+			t.Fatalf("%s: %v", c.id, err)
+		}
+		sql(t, store, fmt.Sprintf(`INSERT INTO eventstore (subject, playhead, type, source, payload, recorded_on)
+			VALUES ('/row/1', %d, 'test.row.a', 'https://it', '{}', '%s')`, n+1, written.Truncate(time.Microsecond).Format(time.RFC3339Nano)))
+		newest, err := store.Recent(context.Background(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		at, err := time.Parse(time.RFC3339Nano, newest[0].Time)
+		got := ISO(at)
+		if err != nil {
+			got = err.Error()
+		}
+		if want := c.expect.At("value"); got != want {
+			t.Errorf("store-time/%s: got %s, want %v", c.id, got, want)
+		}
+	}
+	t.Logf("store-time: %d cases asked", len(cases))
+}

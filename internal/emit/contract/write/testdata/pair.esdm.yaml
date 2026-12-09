@@ -1,0 +1,58 @@
+apiVersion: schema.esdm.io/core/v1
+kind: domain
+name: lab
+---
+apiVersion: schema.esdm.io/core/v1
+kind: bounded-context
+name: desk
+scope: { domain: lab }
+---
+apiVersion: schema.esdm.io/core/v1
+kind: aggregate
+name: left
+scope: { domain: lab, boundedContext: desk }
+identifiedBy: { source: state, field: left }
+state: { type: object, properties: { left: { type: string }, right: { type: string } }, required: [left] }
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: left-opened
+scope: { domain: lab, boundedContext: desk, aggregate: left }
+data: { type: object, properties: { left: { type: string }, right: { type: string } }, required: [left] }
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: open-left
+metadata: { annotations: { esdm-extensions.io/lifecycle: create } }
+scope: { domain: lab, boundedContext: desk, aggregate: left }
+data: { type: object, properties: { left: { type: string }, right: { type: string } }, required: [left] }
+publishes: [left-opened]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: aggregate
+name: right
+scope: { domain: lab, boundedContext: desk }
+identifiedBy: { source: state, field: right }
+state: { type: object, properties: { right: { type: string } }, required: [right] }
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: right-opened
+scope: { domain: lab, boundedContext: desk, aggregate: right }
+data: { type: object, properties: { right: { type: string } }, required: [right] }
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: open-right
+metadata: { annotations: { esdm-extensions.io/lifecycle: create } }
+scope: { domain: lab, boundedContext: desk, aggregate: right }
+data: { type: object, properties: { right: { type: string } }, required: [right] }
+publishes: [right-opened]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: policy
+name: open-the-right
+scope: { domain: lab }
+deliveryGuarantee: at-most-once
+handles: [{ boundedContext: desk, aggregate: left, event: left-opened }]
+emits: [{ boundedContext: desk, aggregate: right, command: open-right }]

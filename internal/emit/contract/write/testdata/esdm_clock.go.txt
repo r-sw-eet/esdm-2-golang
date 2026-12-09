@@ -1,0 +1,15 @@
+package esdm
+
+import (
+	"sync/atomic"
+	"time"
+)
+
+var cwAhead atomic.Int64
+
+func init() {
+	standstillClock = func() time.Time { return time.Now().Add(time.Duration(cwAhead.Load())) }
+}
+
+// PassStandstillClock moves the clock of the standstill watch ahead; a test seam, copied in for these tests only.
+func PassStandstillClock(by time.Duration) { cwAhead.Add(int64(by)) }

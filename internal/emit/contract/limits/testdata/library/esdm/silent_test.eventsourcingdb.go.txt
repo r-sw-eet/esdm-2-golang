@@ -1,0 +1,113 @@
+package esdm
+
+import (
+	"context"
+	"net"
+	"sync"
+	"testing"
+	"time"
+)
+
+// limSilent is a server that takes connections and reads what comes, and never answers.
+func limSilent(t *testing.T) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var held []net.Conn
+	t.Cleanup(func() {
+		_ = listener.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, conn := range held {
+			_ = conn.Close()
+		}
+	})
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			held = append(held, conn)
+			mu.Unlock()
+			go func() {
+				buf := make([]byte, 4096)
+				for {
+					if _, err := conn.Read(buf); err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	return "http://" + listener.Addr().String()
+}
+
+func TestSilentEventsourcingdbEndsTheCall(t *testing.T) {
+	store := storeAt(t, limSilent(t))
+	ctx := context.Background()
+	calls := map[string]func() error{
+		"load": func() error {
+			_, err := Load[int](ctx, store, "/row/1", nil)
+			return err
+		},
+		"append": func() error {
+			return store.Append(ctx, "/row/1", []Written{{Type: "test.row.a", Payload: NewObject()}}, nil, "corr", nil)
+		},
+		"query": func() error {
+			_, err := store.Query(ctx, "e.type == 'test.row.a'")
+			return err
+		},
+		"head": func() error {
+			_, err := store.Head(ctx)
+			return err
+		},
+		"recent": func() error {
+			_, err := store.Recent(ctx, 50)
+			return err
+		},
+		"probe": func() error { return limFailure(store.Check(ctx)) },
+		"feed": func() error {
+			feed, err := store.Observe(ctx, nil)
+			if err != nil {
+				return err
+			}
+			defer feed.Close()
+			_, err = feed.Next(ctx)
+			return err
+		},
+	}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for name, call := range calls {
+		wg.Go(func() {
+			kind, took := limJudged(call)
+			mu.Lock()
+			defer mu.Unlock()
+			if kind != "transient" || took < 9900*time.Millisecond || took >= 19*time.Second {
+				t.Errorf("%s: %s after %s", name, kind, took)
+			}
+		})
+	}
+	wg.Wait()
+
+	real := kitFreshStore(t)
+	quiet, err := real.Observe(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer quiet.Close()
+	if event, came, err := quiet.Within(ctx, 25*time.Second); came {
+		t.Fatalf("the quiet feed ended or gave %v: %v", event, err)
+	}
+	if err := real.Append(ctx, "/row/1", []Written{{Type: "test.row.a", Payload: NewObject()}}, nil, "corr", nil); err != nil {
+		t.Fatal(err)
+	}
+	if event, err := quiet.Next(ctx); err != nil || event.Subject != "/row/1" {
+		t.Fatalf("after 25 s the feed gives %v: %v", event, err)
+	}
+}

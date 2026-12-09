@@ -1,0 +1,115 @@
+package esdm
+
+import (
+	"log/slog"
+	"maps"
+	"slices"
+	"strconv"
+)
+
+// Copied is data with the fields of the event the command takes over as they are; one that is absent stays absent.
+func Copied(event, data *Object, fields ...string) *Object {
+	for _, name := range fields {
+		if value, ok := event.Get(name); ok {
+			data.Set(name, Clone(value))
+		}
+	}
+	return data
+}
+
+// StatedOnly leaves out an optional field with a type that a mapping set to null, so it states nothing.
+func StatedOnly(data *Object, optional ...string) *Object {
+	if data == nil {
+		return nil
+	}
+	for _, name := range optional {
+		if value, ok := data.Get(name); ok && value == nil {
+			data.Delete(name)
+		}
+	}
+	return data
+}
+
+// Settled is what one command of a policy came to: a refusal is final and the next command goes on, anything else
+// tries the event again.
+func Settled(command, causation string, refused *APIError) error {
+	switch {
+	case refused == nil:
+		return nil
+	case refused.IsRefusal():
+		slog.Warn(command+" "+causation+" refused, the reaction is done", "error", refused.HaltText())
+		return nil
+	}
+	return refused
+}
+
+// Constraint is a FEEL constraint of a reaction with its answer for one event.
+type Constraint struct {
+	Name  string
+	Holds bool
+}
+
+// Holds tells whether the constraints of a reaction hold for the event; the first that does not ends the reaction.
+func Holds(event StoredEvent, constraints ...Constraint) bool {
+	for _, c := range constraints {
+		if !c.Holds {
+			slog.Info("event "+event.ID+" skipped, "+c.Name+" does not hold, the reaction is done", "event", event.ID, "constraint", c.Name)
+			return false
+		}
+	}
+	return true
+}
+
+// FromFeel is a FEEL value as a JSON value of the app: a number is written as short as it reads, a context with its
+// keys in order.
+func FromFeel(value any) any {
+	switch v := value.(type) {
+	case float64:
+		return Number(v)
+	case map[string]any:
+		out := NewObject()
+		for _, key := range slices.Sorted(maps.Keys(v)) {
+			out.Set(key, FromFeel(v[key]))
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = FromFeel(item)
+		}
+		return out
+	}
+	return value
+}
+
+// FeelObject is a FEEL value as command data; anything but a context sends nothing.
+func FeelObject(value any) *Object {
+	object, _ := FromFeel(value).(*Object)
+	return object
+}
+
+// OutboxId is M11 `outbox_id`: a command's id, the same on every replay of its trigger, which the write side records as
+// the cause.
+func OutboxId(process, key, trigger string, index int) string {
+	return process + ":" + key + ":" + trigger + ":" + strconv.Itoa(index)
+}
+
+// ArmingID is the id of one arming of a timer, the same on every replay. The trigger is an event's position or the
+// arming id of the firing that armed it.
+func ArmingID(process, key, timer, trigger string) string {
+	return uuidV5(process + ":" + key + ":" + timer + ":" + trigger)
+}
+
+// Defaulted gives each field the reaction left out its default from the command's schema, by name and value pairs, as
+// a caller's command gets it at the door.
+func Defaulted(data *Object, defaults ...any) *Object {
+	if data == nil {
+		return nil
+	}
+	for i := 0; i+1 < len(defaults); i += 2 {
+		if name := defaults[i].(string); !data.Has(name) {
+			data.Set(name, Clone(defaults[i+1]))
+		}
+	}
+	return data
+}

@@ -1,0 +1,4 @@
+package esdm
+
+// SetAppendBegins makes step run before each append reaches the store; a test seam, copied in for the live tests only.
+func SetAppendBegins(step func(subject string)) { appendBegins = step }

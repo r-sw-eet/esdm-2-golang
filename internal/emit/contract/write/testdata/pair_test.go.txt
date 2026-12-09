@@ -1,0 +1,110 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"log/slog"
+	"strings"
+	"sync"
+	"testing"
+
+	"__MODULE__/esdm"
+	"__MODULE__/policies"
+)
+
+type cwLog struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *cwLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *cwLog) lines() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.Split(l.buf.String(), "\n")
+}
+
+func TestTakenSubjectIsFinalForAPolicy(t *testing.T) {
+	log := &cwLog{}
+	slog.SetDefault(slog.New(slog.NewTextHandler(log, nil)))
+	warned := func() (n int) {
+		for _, line := range log.lines() {
+			if strings.Contains(line, "level=WARN") && strings.Contains(line, "open-right") {
+				n++
+			}
+		}
+		return n
+	}
+	ctx := context.Background()
+	a := cwApp(t, true)
+	tasks, refused := worker(ctx, a)
+	if refused != nil {
+		t.Fatal(refused.message)
+	}
+	for _, task := range tasks {
+		go task()
+	}
+	defer a.registry.Stopping().End()
+	const policy = "policy_open_the_right_1"
+	left := func(left, right string) {
+		written := []esdm.Written{{Type: "lab.left.left-opened", Payload: esdm.NewObject("left", left, "right", right)}}
+		if err := a.store.Append(ctx, "/left/"+left, written, nil, "c", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	settled := func() {
+		head, err := a.store.Head(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cwEventually(t, "the policy has handled every event", func() bool {
+			at, err := esdm.LoadCursor(ctx, a.db(), policy)
+			return err == nil && at != nil && *at >= *head
+		})
+	}
+	left("l1", "r1")
+	settled()
+	first, err := a.store.Events(ctx, "/left/l1", false)
+	if err != nil || len(first) != 1 {
+		t.Fatal(first, err)
+	}
+	if err := policies.OnOpenTheRight(ctx, a.store, first[0]); err != nil {
+		t.Fatal(err)
+	}
+	if n := warned(); n != 0 {
+		t.Errorf("%d warnings after the first event again", n)
+	}
+	left("l2", "r1")
+	left("l3", "r3")
+	settled()
+	rows, err := a.registry.All(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows {
+		if row.ID == policy && row.State != "running" {
+			t.Errorf("the policy is %s", row.State)
+		}
+	}
+	if n := warned(); n != 1 {
+		t.Errorf("%d warnings, want 1: %q", n, log.lines())
+	}
+	var rights []string
+	for _, subject := range []string{"/right/r1", "/right/r3"} {
+		events, err := a.store.Events(ctx, subject, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range events {
+			rights = append(rights, e.Type+" "+esdm.Text(e.PayloadObject().At("right")))
+		}
+	}
+	if strings.Join(rights, ",") != `lab.right.right-opened "r1",lab.right.right-opened "r3"` {
+		t.Errorf("rights %v", rights)
+	}
+}

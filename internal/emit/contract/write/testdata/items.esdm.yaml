@@ -1,0 +1,69 @@
+apiVersion: schema.esdm.io/core/v1
+kind: domain
+name: lab
+---
+apiVersion: schema.esdm.io/core/v1
+kind: bounded-context
+name: work
+scope: { domain: lab }
+---
+apiVersion: schema.esdm.io/core/v1
+kind: aggregate
+name: item
+scope: { domain: lab, boundedContext: work }
+identifiedBy: { source: state, field: id }
+state:
+  type: object
+  properties: { id: { type: string }, note: { type: string }, size: { type: integer, default: 7 }, extra: {} }
+  required: [id]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: item-added
+scope: { domain: lab, boundedContext: work, aggregate: item }
+data:
+  type: object
+  properties: { id: { type: string }, note: { type: string }, size: { type: integer, default: 7 }, extra: {} }
+  required: [id]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: add-item
+scope: { domain: lab, boundedContext: work, aggregate: item }
+data:
+  type: object
+  properties: { id: { type: string }, note: { type: string }, size: { type: integer, default: 7 }, extra: {} }
+  required: [id]
+publishes: [item-added]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: item-changed
+scope: { domain: lab, boundedContext: work, aggregate: item }
+data:
+  type: object
+  properties: { id: { type: string }, note: { type: string }, size: { type: integer, default: 7 }, extra: {} }
+  required: [id]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: change-item
+scope: { domain: lab, boundedContext: work, aggregate: item }
+data:
+  type: object
+  properties: { id: { type: string }, note: { type: string }, extra: {} }
+  required: [id]
+publishes: [item-changed]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: read-model
+name: items
+scope: { domain: lab, boundedContext: work }
+paradigm: tabular
+schema:
+  type: object
+  properties: { id: { type: string }, note: { type: string }, size: { type: integer, default: 7 }, extra: {} }
+  required: [id]
+projections:
+  - { boundedContext: work, aggregate: item, event: item-added }
+  - { boundedContext: work, aggregate: item, event: item-changed }

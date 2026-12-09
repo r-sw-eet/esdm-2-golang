@@ -1,0 +1,48 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"testing"
+
+	"go.mongodb.org/mongo-driver/v2/mongo"
+
+	"__MODULE__/esdm"
+	"__MODULE__/identity"
+)
+
+func TestRowsFollowAnchorAndDelete(t *testing.T) {
+	db := cwApp(t, true).db()
+	ctx := context.Background()
+	shown := func(model *esdm.ReadModel, field string) []string {
+		var out []string
+		for _, row := range cwRows(t, db, model.Collection) {
+			out = append(out, fmt.Sprint(row[field]))
+		}
+		slices.Sort(out)
+		return out
+	}
+	given := [][2]string{
+		{"registered", `{"id":"u1","email":"a@x","name":"A","status":"active"}`},
+		{"renamed", `{"id":"u1","name":"B"}`},
+		{"renamed", `{"id":"u2","name":"C"}`},
+		{"removed", `{"id":"u1","email":"a@x","status":"removed"}`},
+	}
+	var seen []string
+	for i, g := range given {
+		parsed, _ := esdm.ParseJSON([]byte(g[1]))
+		id := parsed.(*esdm.Object).At("id").(string)
+		event := cwEvent(int64(i+1), "accounts.user."+g[0], "/user/"+id, g[1])
+		for _, project := range []func(context.Context, *mongo.Database, esdm.StoredEvent) error{identity.ProjectUsers, identity.ProjectRemovals, identity.ProjectNames} {
+			if err := project(ctx, db, event); err != nil {
+				t.Fatal(err)
+			}
+		}
+		seen = append(seen, fmt.Sprint(shown(identity.Users, "name"), shown(identity.Removals, "email"), shown(identity.Names, "name")))
+	}
+	want := []string{"[A] [] [A]", "[A] [] [B]", "[A] [] [B]", "[] [a@x] [B]"}
+	if !slices.Equal(seen, want) {
+		t.Errorf("seen %q, want %q", seen, want)
+	}
+}

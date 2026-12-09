@@ -1,0 +1,4 @@
+package dcb
+
+// SetReadBegins makes step run before each read of the boundary module; a test seam, copied in for the live tests only.
+func SetReadBegins(step func(what string)) { readBegins = step }

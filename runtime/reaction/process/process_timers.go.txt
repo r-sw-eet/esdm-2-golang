@@ -1,0 +1,57 @@
+package process
+
+import (
+	"time"
+
+	"__MODULE__/esdm"
+)
+
+// After is the due time of a timer armed at from with a delay; a month that lacks the day gives its last day.
+func After(timer string, from time.Time, value int64, unit string) Arming {
+	due := from
+	switch unit {
+	case "seconds":
+		due = from.Add(time.Duration(value) * time.Second)
+	case "minutes":
+		due = from.Add(time.Duration(value) * time.Minute)
+	case "hours":
+		due = from.Add(time.Duration(value) * time.Hour)
+	case "days":
+		due = from.Add(time.Duration(value) * 24 * time.Hour)
+	case "weeks":
+		due = from.Add(time.Duration(value) * 7 * 24 * time.Hour)
+	case "months":
+		due = addMonths(from, value)
+	case "years":
+		due = addMonths(from, value*12)
+	}
+	return Arming{Timer: timer, Due: due, Armed: true}
+}
+
+func addMonths(from time.Time, months int64) time.Time {
+	if months < 0 {
+		return from
+	}
+	utc := from.UTC()
+	index := int64(utc.Year())*12 + int64(utc.Month()-1) + months
+	year, month := int(index/12), int(index%12)+1
+	last := time.Date(year, time.Month(month)+1, 0, 0, 0, 0, 0, time.UTC).Day()
+	return time.Date(year, time.Month(month), min(utc.Day(), last), utc.Hour(), utc.Minute(), utc.Second(), utc.Nanosecond(), time.UTC)
+}
+
+// At is the due time of a timer at a state property, in whatever form an older event stored it; a day is its midnight
+// in UTC, and anything that is no time arms nothing.
+func At(timer string, value any) Arming {
+	text, ok := value.(string)
+	if !ok {
+		return Arming{Timer: timer}
+	}
+	utc := text + "T00:00:00.000Z"
+	if !esdm.IsDay(text) {
+		if utc, ok = esdm.InUTC(text); !ok {
+			return Arming{Timer: timer}
+		}
+	}
+	due, err := time.Parse(time.RFC3339Nano, utc)
+	return Arming{Timer: timer, Due: due, Armed: err == nil}
+}

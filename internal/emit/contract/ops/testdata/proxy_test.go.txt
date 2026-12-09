@@ -1,0 +1,218 @@
+package main
+
+import (
+	"net"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// proxy is a TCP proxy before a store: it passes bytes, or holds them, or cuts every connection, or keeps the open
+// ones silent while new ones work.
+type proxy struct {
+	mu       sync.Mutex
+	changed  *sync.Cond
+	target   string
+	listener net.Listener
+	mode     string
+	lines    map[*proxyLine]struct{}
+	delay    time.Duration
+	accepted atomic.Int64
+	// rule judges each part one side sends: "pass", "stall" (the line goes silent until noRule), "wait" (this part
+	// waits ruleWait) or "break".
+	rule     func(fromApp bool, part []byte) string
+	ruleWait time.Duration
+}
+
+type proxyLine struct {
+	client, server net.Conn
+	frozen         bool
+}
+
+func newProxy(t *testing.T, target string) *proxy {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &proxy{target: target, listener: listener, mode: "open", lines: map[*proxyLine]struct{}{}}
+	p.changed = sync.NewCond(&p.mu)
+	go p.serve()
+	t.Cleanup(func() {
+		listener.Close()
+		p.cut()
+	})
+	return p
+}
+
+func (p *proxy) address() string { return p.listener.Addr().String() }
+
+func (p *proxy) set(mode string) {
+	p.mu.Lock()
+	p.mode = mode
+	if mode == "cut" {
+		for line := range p.lines {
+			line.client.Close()
+			if line.server != nil {
+				line.server.Close()
+			}
+		}
+		clear(p.lines)
+	}
+	p.changed.Broadcast()
+	p.mu.Unlock()
+}
+
+// cut closes every connection and every new one.
+func (p *proxy) cut() { p.set("cut") }
+
+// hold passes no byte on any connection, and opens none to the store.
+func (p *proxy) hold() { p.set("hold") }
+
+func (p *proxy) open() { p.set("open") }
+
+// freeze keeps every open connection silent; new ones work.
+func (p *proxy) freeze() {
+	p.mu.Lock()
+	for line := range p.lines {
+		line.frozen = true
+	}
+	p.mu.Unlock()
+}
+
+// dropFrozen closes every silent connection.
+func (p *proxy) dropFrozen() {
+	p.mu.Lock()
+	for line := range p.lines {
+		if line.frozen {
+			line.client.Close()
+			if line.server != nil {
+				line.server.Close()
+			}
+			delete(p.lines, line)
+		}
+	}
+	p.changed.Broadcast()
+	p.mu.Unlock()
+}
+
+func (p *proxy) leadsTo(target string) {
+	p.mu.Lock()
+	p.target = target
+	p.mu.Unlock()
+}
+
+func (p *proxy) setRule(rule func(fromApp bool, part []byte) string) {
+	p.mu.Lock()
+	p.rule = rule
+	p.mu.Unlock()
+}
+
+// noRule passes everything again, and every stalled line goes on.
+func (p *proxy) noRule() {
+	p.mu.Lock()
+	p.rule = nil
+	for line := range p.lines {
+		line.frozen = false
+	}
+	p.changed.Broadcast()
+	p.mu.Unlock()
+}
+
+// waitOnRule is how long a part the rule answers "wait" is held.
+func (p *proxy) waitOnRule(wait time.Duration) {
+	p.mu.Lock()
+	p.ruleWait = wait
+	p.mu.Unlock()
+}
+
+func (p *proxy) delayBy(wait time.Duration) {
+	p.mu.Lock()
+	p.delay = wait
+	p.mu.Unlock()
+}
+
+func (p *proxy) serve() {
+	for {
+		client, err := p.listener.Accept()
+		if err != nil {
+			return
+		}
+		p.accepted.Add(1)
+		go p.carry(client)
+	}
+}
+
+func (p *proxy) carry(client net.Conn) {
+	line := &proxyLine{client: client}
+	p.mu.Lock()
+	for p.mode == "hold" {
+		p.changed.Wait()
+	}
+	if p.mode == "cut" {
+		p.mu.Unlock()
+		client.Close()
+		return
+	}
+	target := p.target
+	p.lines[line] = struct{}{}
+	p.mu.Unlock()
+	server, err := net.DialTimeout("tcp", target, 5*time.Second)
+	if err != nil {
+		client.Close()
+		return
+	}
+	p.mu.Lock()
+	line.server = server
+	if _, kept := p.lines[line]; !kept {
+		server.Close()
+	}
+	p.mu.Unlock()
+	go p.pass(line, client, server, true)
+	p.pass(line, server, client, false)
+}
+
+// pass copies one direction; a held or frozen line waits before it writes what it read.
+func (p *proxy) pass(line *proxyLine, from, to net.Conn, fromApp bool) {
+	buffer := make([]byte, 64*1024)
+	for {
+		n, err := from.Read(buffer)
+		if n > 0 {
+			p.mu.Lock()
+			held := time.Duration(0)
+			if p.rule != nil {
+				switch p.rule(fromApp, buffer[:n]) {
+				case "wait":
+					held = p.ruleWait
+				case "break":
+					p.mu.Unlock()
+					from.Close()
+					to.Close()
+					return
+				case "stall":
+					line.frozen = true
+				}
+			}
+			for (p.mode == "hold" || line.frozen) && p.mode != "cut" {
+				p.changed.Wait()
+			}
+			cut, delay := p.mode == "cut", p.delay
+			p.mu.Unlock()
+			if cut {
+				break
+			}
+			if delay+held > 0 {
+				time.Sleep(delay + held)
+			}
+			if _, err := to.Write(buffer[:n]); err != nil {
+				break
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	from.Close()
+	to.Close()
+}

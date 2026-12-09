@@ -1,0 +1,566 @@
+package esdm
+
+// The kit of the contract tests inside package esdm: a read store of a test's own, a client whose commands are recorded
+// and that a fail point of the server can fail alone, the scripted feed FEED3, and the log.
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/event"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+)
+
+func kitHex(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// kitPrefix names the containers of a test, so `scripts/stores.sh down` removes them too.
+func kitPrefix() string {
+	if prefix := os.Getenv("ESDM_IT_PREFIX"); prefix != "" {
+		return prefix
+	}
+	return "esdm-golang-it"
+}
+
+func kitEventually(t *testing.T, what string, holds func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if holds() {
+			return
+		}
+	}
+	t.Fatalf("never: %s", what)
+}
+
+// kitMongo is the URL of the read store of the tests.
+func kitMongo(t *testing.T) string {
+	t.Helper()
+	url := os.Getenv("ESDM_IT_MONGO_URL")
+	if url == "" {
+		t.Skip("ESDM_IT_MONGO_URL is not set: eval \"$(scripts/stores.sh up)\"")
+	}
+	return url
+}
+
+// kitWatched is the read store as a client of its own: what it sends is recorded, and the server can fail it alone.
+type kitWatched struct {
+	DB   *mongo.Database
+	Name string
+	mu   sync.Mutex
+	sent []kitCommand
+}
+
+type kitCommand struct {
+	name    string
+	command bson.Raw
+}
+
+// kitWatch is a client of a fresh database; tell sees each command before it is sent.
+func kitWatch(t *testing.T, db string, tell func(name string, command bson.Raw)) *kitWatched {
+	t.Helper()
+	url := kitMongo(t)
+	w := &kitWatched{Name: "w" + kitHex(8)}
+	monitor := &event.CommandMonitor{Started: func(_ context.Context, started *event.CommandStartedEvent) {
+		if tell != nil {
+			tell(started.CommandName, started.Command)
+		}
+		w.mu.Lock()
+		w.sent = append(w.sent, kitCommand{started.CommandName, slices.Clone(started.Command)})
+		w.mu.Unlock()
+	}}
+	client, err := mongo.Connect(options.Client().ApplyURI(url).SetAppName(w.Name).SetMonitor(monitor).SetMaxPoolSize(MongoPool).
+		SetMaxConnIdleTime(MongoLife).SetConnectTimeout(MongoConnect).SetServerSelectionTimeout(MongoWait))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Disconnect(context.Background()) })
+	w.DB = client.Database(db)
+	return w
+}
+
+// Taken are the commands of this name sent since the last call.
+func (w *kitWatched) Taken(name string) []bson.Raw {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var out []bson.Raw
+	for _, c := range w.sent {
+		if c.name == name {
+			out = append(out, c.command)
+		}
+	}
+	w.sent = nil
+	return out
+}
+
+// Lose makes the next times of these commands lose their connection before they are answered.
+func (w *kitWatched) Lose(t *testing.T, commands []string, times int) {
+	t.Helper()
+	kitFailPoint(t, w.DB.Client(), bson.D{{Key: "times", Value: times}}, bson.D{{Key: "failCommands", Value: commands},
+		{Key: "closeConnection", Value: true}, {Key: "appName", Value: w.Name}})
+}
+
+var kitFailPointHeld sync.Once
+
+// kitFailPoint sets the one fail point of the server; one test process at a time uses it.
+func kitFailPoint(t *testing.T, client *mongo.Client, mode any, data bson.D) {
+	t.Helper()
+	kitFailPointHeld.Do(func() {
+		file, err := os.Create(filepath.Join(os.TempDir(), "esdm-it-fail-point.lock"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX); err != nil {
+			t.Fatal(err)
+		}
+	})
+	point := bson.D{{Key: "configureFailPoint", Value: "failCommand"}, {Key: "mode", Value: mode}, {Key: "data", Value: data}}
+	if err := client.Database("admin").RunCommand(context.Background(), point).Err(); err != nil {
+		t.Fatalf("a fail point: %v", err)
+	}
+	t.Cleanup(func() {
+		off := bson.D{{Key: "configureFailPoint", Value: "failCommand"}, {Key: "mode", Value: "off"}}
+		_ = client.Database("admin").RunCommand(context.Background(), off).Err()
+	})
+}
+
+// kitDB is a fresh database of the read store, dropped after the test.
+func kitDB(t *testing.T) *mongo.Database {
+	t.Helper()
+	client, err := mongo.Connect(options.Client().ApplyURI(kitMongo(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := client.Database("st_" + kitHex(6))
+	t.Cleanup(func() {
+		_ = db.Drop(context.Background())
+		_ = client.Disconnect(context.Background())
+	})
+	return db
+}
+
+// kitLog is what the app logs while a test runs.
+type kitLog struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *kitLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *kitLog) Lines() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.Split(strings.TrimSpace(l.buf.String()), "\n")
+}
+
+func kitRecorded(t *testing.T) *kitLog {
+	log := &kitLog{}
+	before := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(log, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(before) })
+	return log
+}
+
+// kitPauses makes the pauses of the failure rule short and counts them.
+func kitPauses(t *testing.T) *atomic.Int64 {
+	var taken atomic.Int64
+	before := Pause
+	Pause = func(time.Duration) {
+		taken.Add(1)
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Cleanup(func() { Pause = before })
+	return &taken
+}
+
+// fake is an event of a test feed: its position is its id.
+type fake struct {
+	position int64
+	subject  string
+}
+
+func feed3() []fake {
+	return []fake{{1, "a"}, {2, "a"}, {3, "a"}}
+}
+
+type does struct {
+	kind  string
+	after time.Duration
+}
+
+var (
+	passes    = does{kind: "passes"}
+	fails     = does{kind: "fails"}
+	outage    = does{kind: "outage"}
+	panics    = does{kind: "panics"}
+	cancelled = does{kind: "cancelled"}
+	held      = does{kind: "held"}
+)
+
+func failsAfter(d time.Duration) does { return does{kind: "fails", after: d} }
+
+// scripted is a subscription whose handler does what a plan says on each run of an event; the last entry stays.
+type scripted struct {
+	mu      sync.Mutex
+	events  []fake
+	handles map[int64][]does
+	runs    []int64
+	release chan struct{}
+}
+
+func newScripted(events []fake, plan map[int64][]does) *scripted {
+	return &scripted{events: events, handles: plan, release: make(chan struct{})}
+}
+
+func (s *scripted) runsOf(position int64) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, p := range s.runs {
+		if p == position {
+			n++
+		}
+	}
+	return n
+}
+
+func (s *scripted) started() []int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []int64
+	for _, p := range s.runs {
+		if p >= 0 {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func (s *scripted) ended(position int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Contains(s.runs, -position)
+}
+
+func (s *scripted) store(position int64, subject string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.events = append(s.events, fake{position, subject})
+}
+
+func (s *scripted) fixed(position int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.handles, position)
+}
+
+func (s *scripted) next(position int64) does {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	left, ok := s.handles[position]
+	switch {
+	case !ok || len(left) == 0:
+		return passes
+	case len(left) > 1:
+		s.handles[position] = left[1:]
+	}
+	return left[0]
+}
+
+func (s *scripted) SameStore(context.Context, *int64, *Last) error { return nil }
+
+func (s *scripted) Settles() time.Duration { return 0 }
+
+func (s *scripted) Feed(ctx context.Context, after *int64) (*Feed, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	feed := &Feed{items: make(chan feedItem), cancel: cancel}
+	at := int64(-1)
+	if after != nil {
+		at = *after
+	}
+	go func() {
+		for {
+			var next *fake
+			s.mu.Lock()
+			for _, e := range s.events {
+				if e.position > at {
+					found := e
+					next = &found
+					break
+				}
+			}
+			s.mu.Unlock()
+			if next == nil {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(5 * time.Millisecond):
+				}
+				continue
+			}
+			event := StoredEvent{ID: fmt.Sprint(next.position), Subject: "/row/" + next.subject, Type: "test.row.a", Data: []byte(`{"payload":{}}`)}
+			select {
+			case feed.items <- feedItem{event: event}:
+				at = next.position
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return feed, nil
+}
+
+func (s *scripted) Key(event StoredEvent) (*string, error) {
+	key := event.Subject
+	return &key, nil
+}
+
+func (s *scripted) Handle(event StoredEvent) error {
+	position, _ := Position(event.ID)
+	s.mu.Lock()
+	s.runs = append(s.runs, position)
+	s.mu.Unlock()
+	d := s.next(position)
+	if d.after > 0 {
+		time.Sleep(d.after)
+	}
+	switch d.kind {
+	case "fails":
+		return FatalFailure("boom")
+	case "outage":
+		return TransientFailure("away")
+	case "panics":
+		panic("boom")
+	case "cancelled":
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		<-ctx.Done()
+		return fmt.Errorf("the task was cancelled: %w", ctx.Err())
+	case "held":
+		<-s.release
+	}
+	s.mu.Lock()
+	s.runs = append(s.runs, -position)
+	s.mu.Unlock()
+	return nil
+}
+
+const kitID = "test_1"
+
+// kitRun is a subscription on a read store of its own, and what the store says of it.
+type kitRun struct {
+	t        *testing.T
+	db       *mongo.Database
+	store    *kitWatched
+	registry *Registry
+	done     chan struct{}
+}
+
+// runOf runs the subscription with a stored document that has these fields.
+func runOf(t *testing.T, s *scripted, stored bson.D) *kitRun {
+	return runOn(t, s, stored, nil)
+}
+
+func runOn(t *testing.T, s *scripted, stored bson.D, tell func(string, bson.Raw)) *kitRun {
+	t.Helper()
+	db := kitDB(t)
+	row := append(Running(), bson.E{Key: "_id", Value: kitID}, bson.E{Key: "position", Value: nil})
+	for _, e := range stored {
+		replaced := false
+		for i := range row {
+			if row[i].Key == e.Key {
+				row[i].Value, replaced = e.Value, true
+			}
+		}
+		if !replaced {
+			row = append(row, e)
+		}
+	}
+	if _, err := db.Collection(Subscriptions).InsertOne(context.Background(), row); err != nil {
+		t.Fatal(err)
+	}
+	r := &kitRun{t: t, db: db, store: kitWatch(t, db.Name(), tell)}
+	r.start(s)
+	return r
+}
+
+// start is a new worker on the same stores.
+func (r *kitRun) start(s *scripted) {
+	r.registry = NewRegistry(r.store.DB, []string{kitID}, nil)
+	r.done = make(chan struct{})
+	registry, done := r.registry, r.done
+	go func() {
+		defer close(done)
+		RunSubscription(registry, kitID, &Lanes{}, s)
+	}()
+	r.t.Cleanup(func() { registry.Stopping().End() })
+}
+
+// stop stops the worker and waits for its subscription to end.
+func (r *kitRun) stop() {
+	r.registry.Stopping().End()
+	select {
+	case <-r.done:
+	case <-time.After(30 * time.Second):
+		r.t.Fatal("the subscription did not end")
+	}
+}
+
+func (r *kitRun) row() bson.D {
+	var doc bson.D
+	if err := r.db.Collection(Subscriptions).FindOne(context.Background(), bson.D{{Key: "_id", Value: kitID}}).Decode(&doc); err != nil {
+		r.t.Fatal(err)
+	}
+	return doc
+}
+
+func (r *kitRun) status() *Object {
+	rows, err := r.registry.All(context.Background())
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return rows[0].Entry()
+}
+
+func (r *kitRun) cursor() *int64 {
+	position, err := LoadCursor(context.Background(), r.db, kitID)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return position
+}
+
+func samePlace(a *int64, b *int64) bool {
+	return a == nil && b == nil || a != nil && b != nil && *a == *b
+}
+
+func at(n int64) *int64 { return &n }
+
+func (r *kitRun) untilCursor(position int64) {
+	r.t.Helper()
+	kitEventually(r.t, fmt.Sprintf("the cursor at %d", position), func() bool { return samePlace(r.cursor(), &position) })
+}
+
+func (r *kitRun) until(state string) *Object {
+	r.t.Helper()
+	kitEventually(r.t, "the state "+state, func() bool { return r.status().At("state") == state })
+	return r.status()
+}
+
+func eventID(status *Object) any {
+	if event, ok := status.At("event").(*Object); ok {
+		return event.At("id")
+	}
+	return nil
+}
+
+// haltedAt waits for the halt at the event with 3 attempts, and the cursor once the older events are done.
+func (r *kitRun) haltedAt(event string, cursor *int64) {
+	r.t.Helper()
+	kitEventually(r.t, "the halt at "+event, func() bool {
+		s := r.status()
+		return s.At("state") == "halted" && eventID(s) == event
+	})
+	if attempts := fmt.Sprint(r.status().At("attempts")); attempts != "3" {
+		r.t.Fatalf("attempts %s", attempts)
+	}
+	kitEventually(r.t, "the saved cursor", func() bool { return samePlace(r.cursor(), cursor) })
+}
+
+// follower runs a projection on a store and notes what it handles and every status it writes.
+type follower struct {
+	run   *kitRun
+	mu    sync.Mutex
+	seen  []int64
+	shown []string
+}
+
+func followStore(t *testing.T, store *Store) *follower {
+	f := &follower{}
+	tell := func(name string, command bson.Raw) {
+		if name != "update" {
+			return
+		}
+		set, ok := command.Lookup("updates", "0", "u", "$set").DocumentOK()
+		if !ok {
+			return
+		}
+		if state, ok := set.Lookup("state").StringValueOK(); ok {
+			attempts, _ := set.Lookup("attempts").AsInt64OK()
+			f.mu.Lock()
+			f.shown = append(f.shown, fmt.Sprintf("%s/%d", state, attempts))
+			f.mu.Unlock()
+		}
+	}
+	db := kitDB(t)
+	row := append(Running(), bson.E{Key: "_id", Value: kitID}, bson.E{Key: "position", Value: nil})
+	if _, err := db.Collection(Subscriptions).InsertOne(context.Background(), row); err != nil {
+		t.Fatal(err)
+	}
+	r := &kitRun{t: t, db: db, store: kitWatch(t, db.Name(), tell)}
+	r.registry = NewRegistry(r.store.DB, []string{kitID}, nil)
+	r.done = make(chan struct{})
+	registry := r.registry
+	go func() {
+		defer close(r.done)
+		RunProjection(registry, store, kitID, func(event StoredEvent) error {
+			position, _ := Position(event.ID)
+			f.mu.Lock()
+			f.seen = append(f.seen, position)
+			f.mu.Unlock()
+			return nil
+		}, func(event StoredEvent) *string { key := event.Subject; return &key })
+	}()
+	t.Cleanup(func() { registry.Stopping().End() })
+	f.run = r
+	return f
+}
+
+
+// survives: a feed that breaks three times still hands over events 1, 2, 3, shows retrying and never a count.
+func survives(t *testing.T, store *Store) {
+	pauses := kitPauses(t)
+	f := followStore(t, store)
+	f.run.untilCursor(3)
+	f.run.until("running")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !slices.Equal(f.seen, []int64{1, 2, 3}) {
+		t.Fatalf("handled %v", f.seen)
+	}
+	retrying := false
+	for _, shown := range f.shown {
+		retrying = retrying || strings.HasPrefix(shown, "retrying")
+		if !strings.HasSuffix(shown, "/0") {
+			t.Fatalf("a count was shown: %v", f.shown)
+		}
+	}
+	if !retrying || !strings.HasPrefix(f.shown[len(f.shown)-1], "running") {
+		t.Fatalf("the states %v", f.shown)
+	}
+	if pauses.Load() < 3 {
+		t.Fatalf("%d pauses", pauses.Load())
+	}
+}
+

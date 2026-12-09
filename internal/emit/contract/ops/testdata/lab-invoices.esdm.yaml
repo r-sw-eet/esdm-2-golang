@@ -1,0 +1,171 @@
+{
+ "apiVersion": "schema.esdm.io/core/v1",
+ "kind": "domain",
+ "name": "lab"
+}
+---
+{
+ "apiVersion": "schema.esdm.io/core/v1",
+ "kind": "bounded-context",
+ "name": "work",
+ "scope": {
+  "domain": "lab"
+ }
+}
+---
+{
+ "apiVersion": "schema.esdm.io/core/v1",
+ "kind": "aggregate",
+ "name": "invoice",
+ "scope": {
+  "domain": "lab",
+  "boundedContext": "work"
+ },
+ "identifiedBy": {
+  "source": "state",
+  "field": "id"
+ },
+ "state": {
+  "type": "object",
+  "properties": {
+   "id": {
+    "type": "string"
+   },
+   "invoiceNumber": {
+    "type": "string"
+   }
+  },
+  "required": [
+   "id"
+  ]
+ }
+}
+---
+{
+ "apiVersion": "schema.esdm.io/core/v1",
+ "kind": "event",
+ "name": "invoice-raised",
+ "scope": {
+  "domain": "lab",
+  "boundedContext": "work",
+  "aggregate": "invoice"
+ },
+ "data": {
+  "type": "object",
+  "properties": {
+   "id": {
+    "type": "string"
+   },
+   "invoiceNumber": {
+    "type": "string"
+   }
+  },
+  "required": [
+   "id"
+  ]
+ }
+}
+---
+{
+ "apiVersion": "schema.esdm.io/core/v1",
+ "kind": "event",
+ "name": "invoice-printed",
+ "scope": {
+  "domain": "lab",
+  "boundedContext": "work",
+  "aggregate": "invoice"
+ },
+ "data": {
+  "type": "object",
+  "properties": {
+   "id": {
+    "type": "string"
+   }
+  },
+  "required": [
+   "id"
+  ]
+ }
+}
+---
+{
+ "apiVersion": "schema.esdm.io/core/v1",
+ "kind": "command",
+ "name": "raise-invoice",
+ "scope": {
+  "domain": "lab",
+  "boundedContext": "work",
+  "aggregate": "invoice"
+ },
+ "data": {
+  "type": "object",
+  "properties": {
+   "id": {
+    "type": "string"
+   },
+   "invoiceNumber": {
+    "type": "string"
+   }
+  },
+  "required": [
+   "id"
+  ]
+ },
+ "publishes": [
+  "invoice-raised"
+ ]
+}
+---
+{
+ "apiVersion": "schema.esdm.io/core/v1",
+ "kind": "command",
+ "name": "print-invoice",
+ "scope": {
+  "domain": "lab",
+  "boundedContext": "work",
+  "aggregate": "invoice"
+ },
+ "data": {
+  "type": "object",
+  "properties": {
+   "id": {
+    "type": "string"
+   }
+  },
+  "required": [
+   "id"
+  ]
+ },
+ "publishes": [
+  "invoice-printed"
+ ]
+}
+---
+{
+ "apiVersion": "schema.esdm.io/core/v1",
+ "kind": "read-model",
+ "name": "invoices",
+ "scope": {
+  "domain": "lab",
+  "boundedContext": "work"
+ },
+ "paradigm": "tabular",
+ "schema": {
+  "type": "object",
+  "properties": {
+   "invoiceNumber": {
+    "type": "string"
+   }
+  },
+  "required": [
+   "invoiceNumber"
+  ]
+ },
+ "projections": [
+  {
+   "boundedContext": "work",
+   "aggregate": "invoice",
+   "event": "invoice-raised"
+  }
+ ]
+}

@@ -1,0 +1,398 @@
+package esdm
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+// preparedDatabase is a database of its own with the event store schema, its URL and a store on it.
+func preparedDatabase(t *testing.T) (string, *Store) {
+	t.Helper()
+	url := database(t)
+	store := pgStoreAt(t, url)
+	if failure := store.Probe(context.Background()); failure != nil {
+		t.Fatal(failure)
+	}
+	return url, store
+}
+
+func TestInsufficientPrivilegeIsMisconfigured(t *testing.T) {
+	url, _ := preparedDatabase(t)
+	_, own := pgRole(t, url)
+	conn := pgAdmin(t, own)
+	for _, statement := range []string{"SELECT * FROM eventstore",
+		"INSERT INTO eventstore (subject, playhead, type, source, payload) VALUES ('/a/1', 1, 'a', 'b', '{}')"} {
+		_, err := conn.Exec(context.Background(), statement)
+		var told *pgconn.PgError
+		if !errors.As(err, &told) || told.Code != "42501" {
+			t.Fatalf("%s: %v", statement, err)
+		}
+		if failure := Classify(err); !failure.Misconfigured {
+			t.Fatalf("%s: %+v", statement, failure)
+		}
+	}
+}
+
+func TestLostPrivilegeHaltsTheFeedAtThree(t *testing.T) {
+	kitPauses(t)
+	url, admin := preparedDatabase(t)
+	for n := 1; n <= 3; n++ {
+		if err := put(admin, fmt.Sprintf("/row/%d", n)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	name, own := pgRole(t, url)
+	owner := pgAdmin(t, url)
+	grant := func(statement string) {
+		if _, err := owner.Exec(context.Background(), fmt.Sprintf(statement, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	grant("GRANT SELECT ON eventstore TO %s")
+	f := followStore(t, pgStoreAt(t, own))
+	f.run.untilCursor(3)
+	grant("REVOKE SELECT ON eventstore FROM %s")
+	status := f.run.until("halted")
+	event, _ := status.At("event").(*Object)
+	if fmt.Sprint(status.At("attempts")) != "3" || event == nil || event.At("id") != "3" || event.At("type") != "read-after" {
+		t.Fatalf("the halt %v", status)
+	}
+	if message, _ := status.At("error").(string); !strings.Contains(message, "permission denied") {
+		t.Fatalf("the error %v", status.At("error"))
+	}
+	if cursor := f.run.cursor(); cursor == nil || *cursor != 3 {
+		t.Fatalf("the cursor %v", cursor)
+	}
+	grant("GRANT SELECT ON eventstore TO %s")
+	if err := put(admin, "/row/4"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.run.registry.Retry(context.Background(), kitID); err != nil {
+		t.Fatal(err)
+	}
+	f.run.untilCursor(4)
+	f.run.until("running")
+	f.mu.Lock()
+	// Each row is a lane of its own, so the handling order across rows is free.
+	seen := slices.Sorted(slices.Values(f.seen))
+	f.mu.Unlock()
+	if !slices.Equal(seen, []int64{1, 2, 3, 4}) {
+		t.Fatalf("handled %v", seen)
+	}
+}
+
+func kindOf(err error) string {
+	if err == nil {
+		return "ok"
+	}
+	return told(Classify(err))
+}
+
+func TestRealStoreErrorsAreClassified(t *testing.T) {
+	url, _ := preparedDatabase(t)
+	conn := pgAdmin(t, url)
+	run := func(statement string) string {
+		_, err := conn.Exec(context.Background(), statement)
+		return kindOf(err)
+	}
+	run("CREATE TABLE probe (n integer NOT NULL)")
+	for statement, want := range map[string]string{"INSERT INTO probe VALUES ('text')": "counted", "INSERT INTO probe VALUES (NULL)": "counted",
+		"SELECT * FROM not_there": "misconfigured"} {
+		if got := run(statement); got != want {
+			t.Fatalf("%s: %s, want %s", statement, got, want)
+		}
+	}
+	head, name := url[:strings.LastIndex(url, "/")+1], url[strings.LastIndex(url, "/")+1:]
+	wrong := strings.Replace(url, "app:app@", "app:wrong@", 1)
+	for _, other := range []string{wrong, head + "not_" + name} {
+		if failure := pgStoreAt(t, other).Check(context.Background()); failure == nil || !failure.Misconfigured {
+			t.Fatalf("%s: %+v", other, failure)
+		}
+	}
+	session := pgAdmin(t, url)
+	var pid int
+	if err := session.QueryRow(context.Background(), "SELECT pg_backend_pid()").Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		_, _ = conn.Exec(context.Background(), "SELECT pg_terminate_backend($1)", pid)
+	}()
+	_, err := session.Exec(context.Background(), "SELECT pg_sleep(20)")
+	if got := kindOf(err); got != "transient" {
+		t.Fatalf("an ended session: %s (%v)", got, err)
+	}
+}
+
+// noted writes down the transaction of each insert into the event store.
+const noted = `CREATE TABLE transactions (id text);
+CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO transactions VALUES (pg_current_xact_id()::text); RETURN NULL; END $$;
+CREATE TRIGGER note AFTER INSERT ON eventstore FOR EACH STATEMENT EXECUTE FUNCTION note()`
+
+func mixed(t *testing.T, count int, most int64) {
+	url, store := preparedDatabase(t)
+	conn := pgAdmin(t, url)
+	if _, err := conn.Exec(context.Background(), noted); err != nil {
+		t.Fatal(err)
+	}
+	same := func(i int) bool { return i < 64 && i%8 == 0 }
+	results := make([]error, count)
+	var wg sync.WaitGroup
+	for i := range count {
+		wg.Go(func() {
+			subject, payload, preconditions := fmt.Sprintf("/row/%d", i), NewObject("i", Number(i)), []Precondition(nil)
+			switch {
+			case same(i):
+				subject, preconditions = "/row/same", []Precondition{UnchangedSince("/row/same", "")}
+			case i == 5:
+				subject, payload = "/row/nul", NewObject("text", "a\x00b")
+			}
+			results[i] = store.Append(context.Background(), subject, []Written{{Type: "test.row.a", Payload: payload}}, preconditions, "corr", nil)
+		})
+	}
+	wg.Wait()
+	var commits int64
+	if err := conn.QueryRow(context.Background(), "SELECT count(DISTINCT id) FROM transactions").Scan(&commits); err != nil {
+		t.Fatal(err)
+	}
+	if commits > most {
+		t.Fatalf("%d commits", commits)
+	}
+	stored, lost := 0, 0
+	for i := range count {
+		if !same(i) {
+			continue
+		}
+		var race *PreconditionFailed
+		switch {
+		case results[i] == nil:
+			stored++
+		case errors.As(results[i], &race):
+			lost++
+		}
+	}
+	if stored != 1 || lost != 7 {
+		t.Fatalf("%d creates stored, %d lost", stored, lost)
+	}
+	var told *pgconn.PgError
+	if !errors.As(results[5], &told) || told.Code != "22P05" {
+		t.Fatalf("the NUL payload: %v", results[5])
+	}
+	for i, err := range results {
+		if !same(i) && i != 5 && err != nil {
+			t.Fatalf("%d: %v", i, err)
+		}
+	}
+	chain, err := store.Verify(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chain.At("intact") != true || fmt.Sprint(chain.At("checked")) != fmt.Sprint(count-8) {
+		t.Fatalf("the chain %v", chain)
+	}
+}
+
+func TestAppendsShareTransactions(t *testing.T) { mixed(t, 64, 32) }
+
+func TestAppendsHoldUnderLoad(t *testing.T) { mixed(t, 320, 80) }
+
+func TestLostAnswerIsNotSentAgain(t *testing.T) {
+	url, _ := preparedDatabase(t)
+	proxy, through := pgBefore(t, url, nil)
+	store := pgStoreAt(t, through)
+	if err := put(store, "/row/0"); err != nil {
+		t.Fatal(err)
+	}
+	var broken atomic.Int64
+	// Only the answer to a batch of two names two results.
+	proxy.setRule(func(fromApp bool, bytes []byte) kitAct {
+		if !fromApp && strings.Contains(string(bytes), "null, null") {
+			broken.Add(1)
+			return 0
+		}
+		return passAll
+	})
+	holder := pgAdmin(t, url)
+	tx, err := holder.Begin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(context.Background(), "SELECT pg_advisory_xact_lock($1)", int64(AppendLock)); err != nil {
+		t.Fatal(err)
+	}
+	kinds := make([]string, 4)
+	var wg sync.WaitGroup
+	// The first append waits for the lock alone, so the other two share the next batch.
+	wg.Go(func() { kinds[1] = kindOf(put(store, "/row/1")) })
+	time.Sleep(100 * time.Millisecond)
+	for _, n := range []int{2, 3} {
+		wg.Go(func() { kinds[n] = kindOf(put(store, fmt.Sprintf("/row/%d", n))) })
+	}
+	time.Sleep(200 * time.Millisecond)
+	_ = tx.Rollback(context.Background())
+	wg.Wait()
+	if got := kinds[1:]; !slices.Equal(got, []string{"ok", "transient", "transient"}) || broken.Load() != 1 {
+		t.Fatalf("%v, %d broken", got, broken.Load())
+	}
+	if err := put(store, "/row/4"); err != nil {
+		t.Fatal(err)
+	}
+	events, err := store.Events(context.Background(), "/", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var subjects []string
+	for _, event := range events {
+		subjects = append(subjects, event.Subject)
+	}
+	slices.Sort(subjects)
+	if !slices.Equal(subjects, []string{"/row/0", "/row/1", "/row/2", "/row/3", "/row/4"}) {
+		t.Fatalf("the subjects %v", subjects)
+	}
+}
+
+// pgCall is one call of the store and the positions it read.
+func pgCall(store *Store, name, subject string) ([]int64, error) {
+	positions := func(events []StoredEvent) []int64 {
+		out := []int64{}
+		for _, e := range events {
+			n, _ := Position(e.ID)
+			out = append(out, n)
+		}
+		return out
+	}
+	ctx := context.Background()
+	switch name {
+	case "feed":
+		feed, err := store.Observe(ctx, nil)
+		if err != nil {
+			return nil, err
+		}
+		defer feed.Close()
+		var seen []StoredEvent
+		for {
+			event, came, err := feed.Within(ctx, 300*time.Millisecond)
+			if !came {
+				return positions(seen), nil
+			}
+			if err != nil {
+				return nil, err
+			}
+			seen = append(seen, event)
+		}
+	case "load":
+		loaded, err := Load[int](ctx, store, "/row/1", func(string, any) (int, bool) { return 1, true })
+		out := []int64{}
+		for i := range loaded.Events {
+			out = append(out, int64(i+1))
+		}
+		return out, err
+	case "boundary":
+		events, err := store.Query(ctx, []Clause{{Type: "test.row.a", Data: NewObject("a", Number(1))}})
+		return positions(events), err
+	case "recent":
+		events, err := store.Recent(ctx, 3)
+		slices.Reverse(events)
+		return positions(events), err
+	case "head":
+		head, err := store.Head(ctx)
+		if err != nil || head == nil {
+			return nil, err
+		}
+		return []int64{*head}, nil
+	}
+	return []int64{}, put(store, subject)
+}
+
+func TestAnswerAfterABrokenOneIsWhole(t *testing.T) {
+	url, _ := preparedDatabase(t)
+	proxy, through := pgBefore(t, url, nil)
+	store := pgStoreAt(t, through)
+	for range 3 {
+		if err := put(store, "/row/1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct {
+		name string
+		want []int64
+	}{{"load", []int64{1, 2, 3}}, {"feed", []int64{1, 2, 3}}, {"boundary", []int64{1, 2, 3}}, {"recent", []int64{1, 2, 3}},
+		{"head", []int64{3}}, {"append", []int64{}}} {
+		var armed atomic.Bool
+		armed.Store(true)
+		proxy.setRule(func(fromApp bool, bytes []byte) kitAct {
+			if ends := rowEnds(bytes); !fromApp && len(ends) >= 3 && armed.Swap(false) {
+				return kitAct(ends[1])
+			}
+			return passAll
+		})
+		broken := "load"
+		if c.name == "feed" {
+			broken = "feed"
+		}
+		if _, err := pgCall(store, broken, ""); kindOf(err) != "transient" {
+			t.Fatalf("before %s: %v", c.name, err)
+		}
+		if armed.Load() {
+			t.Fatalf("nothing broke before %s", c.name)
+		}
+		got, err := pgCall(store, c.name, "/row/2")
+		if err != nil || !slices.Equal(got, c.want) {
+			t.Fatalf("%s: %v %v, want %v", c.name, got, err, c.want)
+		}
+	}
+	events, err := store.Events(context.Background(), "/", true)
+	if err != nil || len(events) != 4 {
+		t.Fatalf("%d events, %v", len(events), err)
+	}
+}
+
+// breakingFeed: the first answer with rows is dropped, the next two break after their first row.
+func breakingFeed(proxy *pgProxy) {
+	var answers atomic.Int64
+	proxy.setRule(func(fromApp bool, bytes []byte) kitAct {
+		ends := rowEnds(bytes)
+		if fromApp || len(ends) == 0 {
+			return passAll
+		}
+		switch answers.Add(1) {
+		case 1:
+			return 0
+		case 2, 3:
+			return kitAct(ends[0])
+		}
+		return passAll
+	})
+}
+
+func threeRows(t *testing.T) string {
+	url, store := preparedDatabase(t)
+	for range 3 {
+		if err := put(store, "/row/1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return url
+}
+
+func TestFeedTransportFailureIsTransient(t *testing.T) {
+	proxy, through := pgBefore(t, threeRows(t), nil)
+	breakingFeed(proxy)
+	survives(t, pgStoreAt(t, through))
+}
+
+func TestTlsPeerCloseIsTransient(t *testing.T) {
+	cert, file := selfSigned(t)
+	proxy, through := pgBefore(t, threeRows(t), &cert)
+	breakingFeed(proxy)
+	survives(t, pgStoreAt(t, through+"?sslmode=verify-full&sslrootcert="+file))
+}

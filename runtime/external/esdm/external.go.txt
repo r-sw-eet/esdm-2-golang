@@ -1,0 +1,429 @@
+package esdm
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math"
+	"net"
+	"net/http"
+	"net/http/httptrace"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+)
+
+// External systems (proposal 0010): outbound calls with their retry, the token check of inbound routes, and the note of
+// answered inbound calls that makes a route idempotent.
+
+const (
+	// HandlerRounds is how often an event handler runs a failed side effect (0010 section 2).
+	HandlerRounds     = 2
+	HandlerRoundPause = time.Second
+	// OutboundTimeout is the whole call, its answer read to the end.
+	OutboundTimeout = 10 * time.Second
+	// LoggedAnswerChars is how much of an answer a log line holds when the wiring asks for it.
+	LoggedAnswerChars = 2000
+	inboundCalls      = "inbound_calls"
+)
+
+// TransientStatuses are the answers of a system that is overloaded or being deployed: like no answer at all.
+var TransientStatuses = []int{429, 502, 503, 504}
+
+// Auth is how a call authenticates: Kind is "", bearer, basic or header, Env the variable of the credential.
+type Auth struct {
+	Kind, Env, Header string
+}
+
+// Call is one call of the wiring files. Errors and logs name the path as it stands there, never a filled one.
+type Call struct {
+	System, Capability, Method, Path string
+	// BaseEnv is the variable of the base URL; it wins over BaseURL of the wiring, which may be missing.
+	BaseEnv, BaseURL string
+	Auth             Auth
+	Times            int
+	Backoff          time.Duration
+	LogResponse      bool
+}
+
+func (c *Call) name() string {
+	return fmt.Sprintf("%s.%s %s %s", c.System, c.Capability, c.Method, c.Path)
+}
+
+// url is the address with its path values, or why the call cannot leave the app.
+func (c *Call) url(values *Object) (string, string) {
+	if c.Auth.Kind != "" && os.Getenv(c.Auth.Env) == "" {
+		return "", c.Auth.Env + " is not set"
+	}
+	base := os.Getenv(c.BaseEnv)
+	if base == "" {
+		base = c.BaseURL
+	}
+	if base == "" {
+		return "", c.BaseEnv + " is not set"
+	}
+	var path strings.Builder
+	rest := c.Path
+	for {
+		before, after, found := strings.Cut(rest, "{")
+		hole, tail, closed := strings.Cut(after, "}")
+		if !found || !closed {
+			break
+		}
+		filled, why := segment(hole, values.At(hole))
+		if why != "" {
+			return "", why
+		}
+		path.WriteString(before + filled)
+		rest = tail
+	}
+	return strings.TrimRight(base, "/") + path.String() + rest, ""
+}
+
+// segment is a value as one segment of a path; one that would lead to another path is refused.
+func segment(name string, value any) (string, string) {
+	text := ""
+	switch v := value.(type) {
+	case nil:
+	case string:
+		text = v
+	default:
+		text = Text(v)
+	}
+	if text == "" || text == "." || text == ".." {
+		return "", fmt.Sprintf("the path value %s is %q", name, text)
+	}
+	var out strings.Builder
+	for _, b := range []byte(text) {
+		if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || strings.IndexByte("-_.!~*'()", b) >= 0 {
+			out.WriteByte(b)
+		} else {
+			fmt.Fprintf(&out, "%%%02X", b)
+		}
+	}
+	return out.String(), ""
+}
+
+// Cast is a body value as the declared type; a value that does not fit is null.
+func Cast(value any, ty string) any {
+	switch v := value.(type) {
+	case nil:
+		return nil
+	case string:
+		switch ty {
+		case "integer":
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+				return json.Number(strconv.FormatInt(n, 10))
+			}
+			return nil
+		case "number":
+			if f, err := strconv.ParseFloat(v, 64); err == nil && !math.IsInf(f, 0) && !math.IsNaN(f) {
+				return Number(f)
+			}
+			return nil
+		}
+		return v
+	case json.Number:
+		switch ty {
+		case "string":
+			return v.String()
+		case "integer":
+			if n, err := v.Int64(); err == nil {
+				return json.Number(strconv.FormatInt(n, 10))
+			}
+			if f, err := v.Float64(); err == nil {
+				return json.Number(strconv.FormatInt(int64(f), 10))
+			}
+			return nil
+		}
+		return v
+	}
+	if ty == "string" {
+		return Text(value)
+	}
+	return value
+}
+
+// The redirect of a system is an answer like a 500: the address in it gets neither the body nor the credential.
+var outbound = &http.Client{
+	Timeout:       OutboundTimeout,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	Transport:     plainTransport(),
+}
+
+// plainTransport asks for no compressed answer, as the other targets do not.
+func plainTransport() *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DisableCompression = true
+	return transport
+}
+
+// reason is one word for an attempt without an answer. The text of the client holds the filled URL, so it is never told.
+func reason(err error, secure, handshook bool) string {
+	var timeout interface{ Timeout() bool }
+	var dns *net.DNSError
+	switch {
+	case errors.As(err, &timeout) && timeout.Timeout():
+		return "timeout"
+	case errors.As(err, &dns):
+		return "dns"
+	case errors.Is(err, syscall.ECONNREFUSED), errors.Is(err, syscall.EHOSTUNREACH), errors.Is(err, syscall.ENETUNREACH):
+		return "refused"
+	case secure && !handshook:
+		return "tls"
+	}
+	return "reset"
+}
+
+// attempt is one request: the status (0 without an answer), the answer, and what went wrong ("" for a whole 2xx).
+func (c *Call) attempt(url string, body []byte, key *string) (int, string, string) {
+	handshook := false
+	trace := &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) { handshook = handshook || info.Reused },
+		TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
+			handshook = handshook || err == nil
+		},
+	}
+	request, err := http.NewRequestWithContext(httptrace.WithClientTrace(context.Background(), trace), c.Method, url, bytes.NewReader(body))
+	if err != nil {
+		return 0, "", "reset"
+	}
+	// A request the client may send again by itself would reach the system twice under one attempt.
+	request.GetBody = nil
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Accept", "*/*")
+	request.Header.Set("User-Agent", "")
+	if key != nil {
+		request.Header.Set("Idempotency-Key", *key)
+	}
+	secret := os.Getenv(c.Auth.Env)
+	switch c.Auth.Kind {
+	case "bearer":
+		request.Header.Set("Authorization", "Bearer "+secret)
+	case "basic":
+		user, password, _ := strings.Cut(secret, ":")
+		request.SetBasicAuth(user, password)
+	case "header":
+		request.Header.Set(c.Auth.Header, secret)
+	}
+	response, err := outbound.Do(request)
+	if err != nil {
+		return 0, "", reason(err, strings.HasPrefix(url, "https:"), handshook)
+	}
+	defer response.Body.Close()
+	answer, err := io.ReadAll(response.Body)
+	switch {
+	case err != nil:
+		return response.StatusCode, "", "broken-answer"
+	case response.StatusCode < 200 || response.StatusCode > 299:
+		return response.StatusCode, string(answer), "HTTP " + strconv.Itoa(response.StatusCode)
+	}
+	return response.StatusCode, string(answer), ""
+}
+
+// Send is M16 `send`: one outbound call with its retry; every attempt is one structured log line with nothing of the
+// event, the credential or the answer. Only a 2xx that arrived whole is a delivery. The call is transient while no
+// attempt got an answer that counts; the status says so, however much of the body arrives.
+func Send(call Call, values *Object, body any, key *string) (int, error) {
+	name := call.name()
+	url, why := call.url(values)
+	if why != "" {
+		return 0, FatalFailure(name + ": " + why)
+	}
+	text, err := json.Marshal(body)
+	if err != nil {
+		return 0, FatalFailure(name + ": " + err.Error())
+	}
+	times := max(call.Times, 1)
+	last, counts := "", false
+	for attempt := 1; attempt <= times; attempt++ {
+		status, answer, wrong := call.attempt(url, text, key)
+		counts = counts || status != 0 && !slices.Contains(TransientStatuses, status)
+		last = wrong
+		attrs := []any{"external_call", call.System + "." + call.Capability, "attempt", attempt, "status", status, "error", last}
+		if call.LogResponse {
+			attrs = append(attrs, "answer", firstChars(answer, LoggedAnswerChars))
+		}
+		slog.Info("external call", attrs...)
+		if last == "" {
+			return status, nil
+		}
+		if attempt < times {
+			Pause(call.Backoff * time.Duration(attempt))
+		}
+	}
+	if counts {
+		return 0, FatalFailure(name + ": " + last)
+	}
+	return 0, TransientFailure(name + ": " + last)
+}
+
+func firstChars(text string, n int) string {
+	for i := range text {
+		if n == 0 {
+			return text[:i]
+		}
+		n--
+	}
+	return text
+}
+
+// RunEffects is M16 `run_effects`: one side effect of an event handler, its second round after a failure (0010 section
+// 2). A run that ends without a 2xx is one failed attempt of the handler's subscription, which counts and halts like
+// any other (1002 section 16).
+func RunEffects(handler string, call func() (int, error)) error {
+	for round := 1; ; round++ {
+		_, err := call()
+		if err == nil || round == HandlerRounds {
+			return err
+		}
+		slog.Warn("side effect failed", "handler", handler, "round", round, "error", Chain(err))
+		Pause(HandlerRoundPause)
+	}
+}
+
+// NotWired is a capability with no declared call: the event halts until someone wires it, and nothing is lost.
+func NotWired(system, capability string) (int, error) {
+	return 0, FatalFailure(system + "." + capability + " is not wired")
+}
+
+// SignatureOK checks an inbound call. hmac: lower-case hex HMAC-SHA256 of the raw body (a `sha256=` prefix is
+// accepted); bearer: the Authorization header carries the secret. A missing secret refuses every call; nil is no header.
+func SignatureOK(kind, envName string, header *string, raw []byte) bool {
+	secret := os.Getenv(envName)
+	if header == nil || secret == "" || *header == "" {
+		return false
+	}
+	given := *header
+	if kind == "bearer" {
+		token, _ := strings.CutPrefix(given, "Bearer ")
+		// Equal digests take the same time whatever the length of the token.
+		a, b := sha256.Sum256([]byte(token)), sha256.Sum256([]byte(secret))
+		return strings.HasPrefix(given, "Bearer ") && subtle.ConstantTimeCompare(a[:], b[:]) == 1
+	}
+	given, _ = strings.CutPrefix(given, "sha256=")
+	sent, err := hex.DecodeString(strings.ToLower(strings.TrimSpace(given)))
+	if err != nil {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(raw)
+	return hmac.Equal(mac.Sum(nil), sent)
+}
+
+// Fingerprint is M16 `fingerprint`: the identity of an inbound call, its path and raw body.
+func Fingerprint(path string, raw []byte) string {
+	sum := sha256.Sum256(append([]byte(path+"\n"), raw...))
+	return hex.EncodeToString(sum[:])
+}
+
+// InboundCausation names the command of a webhook call like one of a reaction, so the event store knows a repeat of it.
+func InboundCausation(fingerprint string) string {
+	return "inbound:" + fingerprint
+}
+
+// Seen is M16 `seen`: the answer an identical earlier call got, if any.
+func Seen(ctx context.Context, db *mongo.Database, fingerprint string) (any, bool, error) {
+	ctx, cancel := Answered(ctx)
+	defer cancel()
+	var found bson.D
+	err := db.Collection(inboundCalls).FindOne(ctx, bson.D{{Key: "_id", Value: fingerprint}}).Decode(&found)
+	if NoDocument(err) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return FromBSON(Field(found, "answer")), true, nil
+}
+
+// Remember is M16 `remember`.
+func Remember(ctx context.Context, db *mongo.Database, fingerprint string, answer any) error {
+	ctx, cancel := Answered(ctx)
+	defer cancel()
+	row := bson.D{{Key: "_id", Value: fingerprint}, {Key: "answer", Value: ToBSON(answer)}}
+	_, err := db.Collection(inboundCalls).ReplaceOne(ctx, bson.D{{Key: "_id", Value: fingerprint}}, row, options.Replace().SetUpsert(true))
+	return err
+}
+
+// Route is one inbound route of the wiring (0010 section 3).
+type Route struct {
+	Path, Kind, Env, Header string
+	Status                  int
+	Idempotent              bool
+}
+
+// Inbound is the door of one inbound route: the token before anything else, then the body, then exactly one command.
+// An idempotent route answers a repeat what its first call got.
+func Inbound(route Route, db *mongo.Database, run func(ctx context.Context, body any, correlationID string, causation *string) (any, *APIError)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		answer, refused := inbound(r, route, db, run)
+		if refused != nil {
+			if refused.Status == http.StatusInternalServerError {
+				slog.Error("an error no route answers", "critical", true, "message", refused.Message, "cause", refused.Cause)
+			}
+			refused.WriteHTTP(w)
+			return
+		}
+		text, err := json.Marshal(answer)
+		if err != nil {
+			Internal(err.Error()).WriteHTTP(w)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(route.Status)
+		_, _ = w.Write(text)
+	}
+}
+
+func inbound(r *http.Request, route Route, db *mongo.Database, run func(context.Context, any, string, *string) (any, *APIError)) (any, *APIError) {
+	raw, refused := ReadBody(r)
+	if refused != nil {
+		return nil, refused
+	}
+	var given *string
+	if values := r.Header.Values(route.Header); len(values) > 0 {
+		given = &values[0]
+	}
+	if !SignatureOK(route.Kind, route.Env, given, raw) {
+		return nil, Unauthorized()
+	}
+	body, refused := ParseBody(raw)
+	if refused != nil {
+		return nil, refused
+	}
+	if !route.Idempotent {
+		return run(r.Context(), body, CorrelationId(r), nil)
+	}
+	fingerprint := Fingerprint(route.Path, raw)
+	if answer, found, err := Seen(r.Context(), db, fingerprint); err != nil {
+		return nil, ReadModelError(err)
+	} else if found {
+		return answer, nil
+	}
+	causation := InboundCausation(fingerprint)
+	answer, refused := run(r.Context(), body, CorrelationId(r), &causation)
+	if refused != nil {
+		return nil, refused
+	}
+	if err := Remember(r.Context(), db, fingerprint, answer); err != nil {
+		return nil, ReadModelError(err)
+	}
+	return answer, nil
+}

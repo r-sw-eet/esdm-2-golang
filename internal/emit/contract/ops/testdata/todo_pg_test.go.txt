@@ -1,0 +1,196 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"__MODULE__/esdm"
+)
+
+// The api as a process of its own while PostgreSQL stands still.
+
+const sessions = "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND application_name <> 'test' AND backend_type = 'client backend'"
+
+var client = &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 60 * time.Second}
+
+// command posts to the api and gives the status and the code of a refusal; 0 when no answer came.
+func command(port, path string, body any) (int, string) {
+	text, _ := json.Marshal(body)
+	response, err := client.Post("http://127.0.0.1:"+port+path, "application/json", bytes.NewReader(text))
+	if err != nil {
+		return 0, err.Error()
+	}
+	defer response.Body.Close()
+	raw, _ := io.ReadAll(response.Body)
+	var answer struct {
+		Details struct {
+			ErrorCode string `json:"errorCode"`
+		} `json:"details"`
+	}
+	_ = json.Unmarshal(raw, &answer)
+	return response.StatusCode, answer.Details.ErrorCode
+}
+
+func addTask(port string) (int, string) {
+	return command(port, "/tasks/add-task", map[string]any{"id": rand.Text(), "title": "T"})
+}
+
+func todoAPI(t *testing.T, x *kitApp) string {
+	t.Helper()
+	port := freePort(t)
+	startProcess(t, x.s, nil, "APP_ROLE=api", "APP_CPUS=2", "HTTP_PORT="+port)
+	eventually(t, "the api answers", func() bool {
+		response, err := http.Get("http://127.0.0.1:" + port + "/health")
+		if err != nil {
+			return false
+		}
+		response.Body.Close()
+		return response.StatusCode == 200
+	})
+	return port
+}
+
+func counted(t *testing.T, conn *pgx.Conn, query string) int64 {
+	t.Helper()
+	var n int64
+	if err := conn.QueryRow(context.Background(), query).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func TestBlockedTableStaysWithinTheBound(t *testing.T) {
+	x := ready(t)
+	test := adminConn(t, x.s.eventStore.databaseURL)
+	var before string
+	if err := test.QueryRow(context.Background(), "SELECT clock_timestamp()::text").Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	own := sessions + " AND backend_start > '" + before + "'"
+	port := todoAPI(t, x)
+	if status, _ := addTask(port); status != 200 {
+		t.Fatalf("add-task: %d", status)
+	}
+	holding := adminConn(t, x.s.eventStore.databaseURL)
+	if _, err := holding.Exec(context.Background(), "BEGIN; LOCK TABLE eventstore IN ACCESS EXCLUSIVE MODE"); err != nil {
+		t.Fatal(err)
+	}
+	var stop atomic.Bool
+	var mu sync.Mutex
+	answers := map[string]int{}
+	var stored atomic.Int64
+	var callers sync.WaitGroup
+	for n := range 60 {
+		callers.Go(func() {
+			for !stop.Load() {
+				status, code := 0, ""
+				if n < 40 {
+					status, code = addTask(port)
+					if status == 200 {
+						stored.Store(time.Now().UnixNano())
+					}
+				} else {
+					status, code = command(port, "/tasks/rename-task", map[string]any{"id": rand.Text(), "title": "T"})
+				}
+				mu.Lock()
+				answers[fmt.Sprintf("%d %s", status, code)]++
+				mu.Unlock()
+			}
+		})
+	}
+	watcher := adminConn(t, x.s.eventStore.databaseURL)
+	var most atomic.Int64
+	watching := make(chan struct{})
+	watched := make(chan struct{})
+	go func() {
+		defer close(watched)
+		for {
+			if now := counted(t, watcher, own); now > most.Load() {
+				most.Store(now)
+			}
+			select {
+			case <-watching:
+				return
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
+	}()
+	time.Sleep(45 * time.Second)
+	if _, err := holding.Exec(context.Background(), "ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+	freed := time.Now()
+	time.Sleep(5 * time.Second)
+	stop.Store(true)
+	callers.Wait()
+	for stored.Load() < freed.UnixNano() {
+		if time.Since(freed) > 60*time.Second {
+			t.Fatal("nothing is stored")
+		}
+		if status, _ := addTask(port); status == 200 {
+			break
+		}
+	}
+	time.Sleep(30 * time.Second)
+	close(watching)
+	<-watched
+	for answer := range answers {
+		if answer != "200 " && answer != "409 ILLEGAL_TRANSITION" && answer != "503 STORE_UNAVAILABLE" {
+			t.Fatalf("answers %v", answers)
+		}
+	}
+	if most.Load() > 11 {
+		t.Fatalf("%d sessions", most.Load())
+	}
+	if left, waiting := counted(t, test, own), counted(t, test, own+" AND wait_event_type = 'Lock'"); left > 10 || waiting != 0 {
+		t.Fatalf("%d sessions, %d wait", left, waiting)
+	}
+}
+
+func TestWaitInTheQueueCounts(t *testing.T) {
+	if os.Getenv("ESDM_FULL") == "" {
+		t.Skip("full tier: ESDM_FULL=1")
+	}
+	x := ready(t)
+	port := todoAPI(t, x)
+	holding := adminConn(t, x.s.eventStore.databaseURL)
+	if _, err := holding.Exec(context.Background(), fmt.Sprintf("BEGIN; SELECT pg_advisory_xact_lock(%d)", esdm.AppendLock)); err != nil {
+		t.Fatal(err)
+	}
+	from := time.Now()
+	answers := make(chan string, 9)
+	var calls sync.WaitGroup
+	calls.Go(func() { status, code := addTask(port); answers <- fmt.Sprintf("%d %s", status, code) })
+	time.Sleep(time.Second)
+	for range 8 {
+		calls.Go(func() { status, code := addTask(port); answers <- fmt.Sprintf("%d %s", status, code) })
+	}
+	calls.Wait()
+	close(answers)
+	if took := time.Since(from); took >= 35*time.Second {
+		t.Fatalf("answered after %s", took)
+	}
+	for answer := range answers {
+		if answer != "503 STORE_UNAVAILABLE" {
+			t.Fatalf("answer %s", answer)
+		}
+	}
+	if _, err := holding.Exec(context.Background(), "ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+	if status, _ := addTask(port); status != 200 {
+		t.Fatalf("add-task after: %d", status)
+	}
+}

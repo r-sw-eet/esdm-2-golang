@@ -1,0 +1,11 @@
+package esdm
+
+import "testing"
+
+// kitFirstPosition is where the first event of an empty store stands.
+const kitFirstPosition = 1
+
+// kitFreshStore is an event store on a database of this test alone.
+func kitFreshStore(t *testing.T) *Store {
+	return liveStore(t)
+}

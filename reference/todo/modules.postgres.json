@@ -1,0 +1,307 @@
+{
+  "format": "esdm-extensions.io/modules/v1",
+  "generator": "esdm-2-golang",
+  "generatorVersion": "0.3.0",
+  "blueprint": "0.3.0",
+  "target": "golang-postgres",
+  "language": "go",
+  "eventStore": "postgresql",
+  "readStore": "mongodb",
+  "app": "todo",
+  "model": {
+    "aggregates": [
+      {
+        "name": "task",
+        "commands": [
+          "add-task",
+          "rename-task",
+          "set-completion",
+          "delete-task"
+        ]
+      }
+    ],
+    "readModels": [
+      {
+        "name": "tasks",
+        "search": false
+      },
+      {
+        "name": "deleted-tasks",
+        "search": false
+      }
+    ],
+    "policies": [],
+    "processManagers": [],
+    "eventHandlers": [],
+    "boundaries": [],
+    "externalSystems": []
+  },
+  "modules": {
+    "store": {
+      "files": [
+        "esdm/store_postgres.go",
+        "esdm/event.go"
+      ],
+      "functions": {
+        "load": "Load",
+        "append": "Append",
+        "observe": "Observe",
+        "head": "Head",
+        "probe": "Probe",
+        "recent": "Recent",
+        "classify": "Classify"
+      }
+    },
+    "write": {
+      "files": [
+        "esdm/write.go"
+      ],
+      "functions": {
+        "create": "Create",
+        "mutate": "Mutate",
+        "backoff": "Backoff",
+        "assert_safe_id": "AssertSafeId",
+        "minted_id": "MintedId",
+        "replayed": "Replayed"
+      }
+    },
+    "errors": {
+      "files": [
+        "esdm/errors.go"
+      ],
+      "functions": {
+        "subject_not_pristine": "SubjectNotPristine",
+        "concurrency_conflict": "ConcurrencyConflict",
+        "illegal_transition": "IllegalTransition",
+        "guard_violation": "GuardViolation",
+        "invalid_id": "InvalidId",
+        "invalid_input": "InvalidInput",
+        "is_transient": "IsTransient",
+        "is_refusal": "IsRefusal",
+        "is_misconfigured": "IsMisconfigured",
+        "to_http": "ToHttp"
+      }
+    },
+    "failure": {
+      "files": [
+        "esdm/failure.go",
+        "esdm/rule.go"
+      ],
+      "functions": {
+        "classify": "Classify",
+        "delay": "Delay",
+        "handle_or_halt": "HandleOrHalt",
+        "value_or_halt": "ValueOrHalt",
+        "read_or_halt": "ReadOrHalt"
+      }
+    },
+    "registry": {
+      "files": [
+        "esdm/registry.go"
+      ],
+      "functions": {
+        "register": "Registry.Register",
+        "retrying": "Registry.Retrying",
+        "passed": "Registry.Passed",
+        "failed": "Registry.Failed",
+        "halt": "Registry.Halt",
+        "halt_process": "HaltProcess",
+        "retry": "Registry.Retry",
+        "skip": "Registry.Skip",
+        "statuses": "Statuses",
+        "halted": "Halted",
+        "halted_processes": "Registry.HaltedProcesses",
+        "degraded": "Degraded"
+      }
+    },
+    "cursor": {
+      "files": [
+        "esdm/cursor.go"
+      ],
+      "functions": {
+        "load": "LoadCursor",
+        "save": "SaveCursor",
+        "ensure": "Ensure",
+        "carry_over": "CarryOver"
+      }
+    },
+    "subscription": {
+      "files": [
+        "esdm/subscription.go",
+        "esdm/projection.go"
+      ],
+      "functions": {
+        "run": "RunSubscription",
+        "window.admit": "Window.Admit",
+        "window.done": "Window.Done",
+        "lanes.queue": "Lanes.Queue"
+      }
+    },
+    "reaction": {
+      "files": [
+        "esdm/reaction.go",
+        "esdm/write.go"
+      ],
+      "functions": {
+        "causation_id": "CausationId",
+        "minted_id": "MintedId"
+      }
+    },
+    "process": {
+      "files": [],
+      "functions": {}
+    },
+    "rows": {
+      "files": [
+        "esdm/rows.go",
+        "esdm/mongo.go"
+      ],
+      "functions": {
+        "upsert": "Upsert",
+        "delete": "Delete",
+        "find": "FindRow",
+        "page": "Page",
+        "distinct": "Distinct",
+        "ensure_indexes": "EnsureIndexes"
+      }
+    },
+    "query": {
+      "files": [
+        "esdm/query.go",
+        "esdm/params.go",
+        "esdm/text.go"
+      ],
+      "functions": {
+        "parse_params": "ParseParams",
+        "run": "RunList",
+        "reindex": "Reindex",
+        "words": "Words",
+        "sort_copy": "SortCopy",
+        "stem": "Stem",
+        "osa_distance": "OSADistance",
+        "distance_m": "DistanceM"
+      }
+    },
+    "boundary": {
+      "files": [],
+      "functions": {}
+    },
+    "app": {
+      "files": [
+        "main.go",
+        "app.go",
+        "health.go",
+        "dev.go",
+        "ops.go"
+      ],
+      "functions": {
+        "main": "main",
+        "probe_stores": "ProbeStores",
+        "health": "Health",
+        "health_subscriptions": "HealthSubscriptions",
+        "dev_catalog": "DevCatalog",
+        "dev_bpmn": "DevBpmn",
+        "dev_events": "DevEvents",
+        "ops_status": "OpsStatus",
+        "ops_retry": "OpsRetry",
+        "ops_skip": "OpsSkip",
+        "ops_retry_instance": "OpsRetryInstance",
+        "ops_skip_instance": "OpsSkipInstance"
+      }
+    },
+    "aggregate.task": {
+      "files": [
+        "tasks/task.go"
+      ],
+      "functions": {
+        "evolve": "Evolve",
+        "fold": "Fold",
+        "admit": "Admit",
+        "subject": "Subject",
+        "decide_add_task": "DecideAddTask",
+        "run_add_task": "RunAddTask",
+        "decide_rename_task": "DecideRenameTask",
+        "run_rename_task": "RunRenameTask",
+        "decide_set_completion": "DecideSetCompletion",
+        "run_set_completion": "RunSetCompletion",
+        "decide_delete_task": "DecideDeleteTask",
+        "run_delete_task": "RunDeleteTask"
+      }
+    },
+    "projection.tasks": {
+      "files": [
+        "tasks/read.go"
+      ],
+      "functions": {
+        "key_tasks": "KeyTasks",
+        "project_tasks": "ProjectTasks"
+      }
+    },
+    "projection.deleted-tasks": {
+      "files": [
+        "tasks/read.go"
+      ],
+      "functions": {
+        "key_deleted_tasks": "KeyDeletedTasks",
+        "project_deleted_tasks": "ProjectDeletedTasks"
+      }
+    }
+  },
+  "names": {
+    "subscriptions": [
+      {
+        "id": "tasks_1",
+        "kind": "projection",
+        "item": "tasks",
+        "start": "beginning"
+      },
+      {
+        "id": "deleted_tasks_1",
+        "kind": "projection",
+        "item": "deleted-tasks",
+        "start": "beginning"
+      }
+    ],
+    "collections": {
+      "subscriptions": "subscriptions",
+      "inboundCalls": "inbound_calls",
+      "rows": {
+        "tasks": "rm_tasks",
+        "deleted-tasks": "rm_deleted_tasks"
+      },
+      "processInstances": {},
+      "processInbox": {}
+    },
+    "roles": [
+      "api",
+      "worker",
+      "all"
+    ],
+    "services": [
+      "eventstore",
+      "readstore",
+      "api",
+      "worker"
+    ],
+    "ops": [
+      "status",
+      "retry",
+      "skip",
+      "retry-instance",
+      "skip-instance"
+    ],
+    "healthStatus": [
+      "httpApi",
+      "eventStore",
+      "readStore",
+      "subscriptions",
+      "processes",
+      "worker"
+    ],
+    "eventStore": {
+      "table": "eventstore",
+      "appendLock": 4711,
+      "notifyChannel": "eventstore"
+    }
+  }
+}

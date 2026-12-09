@@ -1,0 +1,51 @@
+package esdm
+
+import "context"
+
+// FeedOf is a feed of the events next gives one after another, until it fails; a test seam, copied in for the live
+// tests only.
+func FeedOf(ctx context.Context, next func(ctx context.Context) (StoredEvent, error)) *Feed {
+	ctx, cancel := context.WithCancel(ctx)
+	feed := &Feed{items: make(chan feedItem), cancel: cancel}
+	go func() {
+		defer close(feed.items)
+		for {
+			event, err := next(ctx)
+			if ctx.Err() != nil {
+				return
+			}
+			select {
+			case feed.items <- feedItem{event: event, err: err}:
+			case <-ctx.Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	return feed
+}
+
+// SetAppendBegins makes step run before each append reaches the store; a test seam, copied in for the live tests only.
+func SetAppendBegins(step func(subject string)) { appendBegins = step }
+
+// WithDefaults is a payload with the defaults of its schema where it lacks a field, as the app writes them; a test seam.
+func WithDefaults(ty string, payload any) any {
+	schema, _ := eventSchemas[ty].(*Object)
+	object, isObject := payload.(*Object)
+	properties, _ := schema.At("properties").(*Object)
+	if !isObject || properties == nil {
+		return payload
+	}
+	for _, name := range properties.Keys() {
+		field, _ := properties.At(name).(*Object)
+		if fallback, has := field.Get("default"); has && !object.Has(name) {
+			object.Set(name, fallback)
+		}
+	}
+	return payload
+}
+
+// HoldForEver takes the lock every feed passes and never frees it, so the worker stands still; a test seam.
+func (r *Registry) HoldForEver() { r.mu.Lock() }

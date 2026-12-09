@@ -1,0 +1,137 @@
+package listing
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/event"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+
+	"__MODULE__/esdm"
+)
+
+// limRead is one read of the read store, from when it was sent until its answer came.
+type limRead struct {
+	began, ended time.Time
+}
+
+// limReads keeps the reads of a client, and holds each one 200 ms before it is sent while slow is set.
+type limReads struct {
+	mu    sync.Mutex
+	open  map[int64]time.Time
+	done  []limRead
+	slow  atomic.Bool
+	reads map[string]bool
+}
+
+func (r *limReads) monitor() *event.CommandMonitor {
+	end := func(id int64, name string) {
+		if !r.reads[name] {
+			return
+		}
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.done = append(r.done, limRead{r.open[id], time.Now()})
+	}
+	return &event.CommandMonitor{
+		Started: func(_ context.Context, e *event.CommandStartedEvent) {
+			if !r.reads[e.CommandName] {
+				return
+			}
+			r.mu.Lock()
+			r.open[e.RequestID] = time.Now()
+			r.mu.Unlock()
+			if r.slow.Load() {
+				time.Sleep(200 * time.Millisecond)
+			}
+		},
+		Succeeded: func(_ context.Context, e *event.CommandSucceededEvent) { end(e.RequestID, e.CommandName) },
+		Failed:    func(_ context.Context, e *event.CommandFailedEvent) { end(e.RequestID, e.CommandName) },
+	}
+}
+
+// taken are the reads since the last call.
+func (r *limReads) taken() []limRead {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	done := r.done
+	r.done = nil
+	return done
+}
+
+// limSteps counts reads in steps: a read is one step after the last one that ended before it began.
+func limSteps(reads []limRead) int {
+	slices.SortFunc(reads, func(a, b limRead) int { return a.began.Compare(b.began) })
+	steps := make([]int, len(reads))
+	most := 0
+	for i, read := range reads {
+		steps[i] = 1
+		for j := range i {
+			if reads[j].ended.Before(read.began) {
+				steps[i] = max(steps[i], steps[j]+1)
+			}
+		}
+		most = max(most, steps[i])
+	}
+	return most
+}
+
+func TestIndependentReadsRunTogether(t *testing.T) {
+	url := os.Getenv("ESDM_IT_MONGO_URL")
+	if url == "" {
+		t.Skip("ESDM_IT_MONGO_URL is not set: eval \"$(scripts/stores.sh up)\"")
+	}
+	ctx := context.Background()
+	reads := &limReads{open: map[int64]time.Time{}, reads: map[string]bool{"find": true, "aggregate": true, "distinct": true}}
+	client, err := mongo.Connect(options.Client().ApplyURI(url).SetMonitor(reads.monitor()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := client.Database(fmt.Sprintf("reads_%d", time.Now().UnixNano()))
+	t.Cleanup(func() {
+		_ = db.Drop(context.Background())
+		_ = client.Disconnect(context.Background())
+	})
+	for n, district := range []string{"ML", "OQ", "SJ"} {
+		payload := map[string]any{"id": fmt.Sprintf("c%d", n), "slug": fmt.Sprintf("c%d", n), "name": "Hammerwerk", "city": "Olda", "district": district,
+			"branchCodes": []any{"25"}, "branchTitles": []any{"Lager"}, "description": "", "lat": 51.0, "lng": -13.0 + float64(n), "listedOn": "2026-01-01"}
+		data, _ := json.Marshal(map[string]any{"payload": payload})
+		listed := esdm.StoredEvent{ID: fmt.Sprint(n + 1), Type: "directory.company.listed", Subject: fmt.Sprintf("/company/c%d", n), Data: data}
+		if err := ProjectCompanies(ctx, db, listed); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// What each search has to do one after the other: words, then rows, then the whole page.
+	for _, c := range []struct {
+		query string
+		steps int
+	}{{"q=hammerwerk&districts=ML&branch=25", 3}, {"sort=distance&near=51,7&districts=ML", 2}, {"near=51,7&districts=ML", 2}, {"districts=ML", 1}} {
+		for range 4 {
+			if _, refused := QueryFindCompanies(ctx, db, c.query); refused != nil {
+				t.Fatal(refused)
+			}
+		}
+		reads.taken()
+		reads.slow.Store(true)
+		answer, refused := QueryFindCompanies(ctx, db, c.query)
+		reads.slow.Store(false)
+		if refused != nil {
+			t.Fatal(refused)
+		}
+		if facets, _ := answer.At("facets").(*esdm.Object); facets == nil || facets.Len() != 2 {
+			t.Fatalf("%s: the facets %v", c.query, answer.At("facets"))
+		}
+		taken := reads.taken()
+		if steps := limSteps(taken); len(taken) <= c.steps || steps > c.steps {
+			t.Errorf("%s: %d reads in %d steps, not at most %d", c.query, len(taken), steps, c.steps)
+		}
+	}
+}

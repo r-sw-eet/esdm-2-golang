@@ -1,0 +1,140 @@
+package esdm
+
+import (
+	"context"
+	"errors"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+)
+
+const (
+	// facetTooLarge is MongoDB's answer to a `$facet` that holds more than 100 MB.
+	facetTooLarge = 4031700
+	// pageReads is how often a page of very large rows is read when some of them change in between.
+	pageReads = 3
+	// rowsPerRead is how many rows one read by their versions asks for.
+	rowsPerRead = 1000
+)
+
+// ListRows is the rows of one read model as a list query reads them: a page of rows too large for one split of the
+// store is read in two steps.
+type ListRows struct {
+	MongoRows
+}
+
+// RowsOf is a read model in the store, for a list query.
+func RowsOf(ctx context.Context, db *mongo.Database, model *ReadModel) ListRows {
+	return ListRows{QueryModel(ctx, db, model)}
+}
+
+// Page implements Rows.
+func (l ListRows) Page(filter, sort *Object, size, before int64) ([]*Object, int64, error) {
+	found, total, err := Page(l.Ctx, l.Collection, filter, sort, size, before)
+	if err == nil || !mongoCode(err, facetTooLarge) {
+		return found, total, err
+	}
+	return largePage(l.Ctx, l.Collection, filter, sort, size, before)
+}
+
+func mongoCode(err error, code int) bool {
+	var server mongo.ServerError
+	return errors.As(err, &server) && server.HasErrorCode(code)
+}
+
+// largePage is first which rows in which version, then those versions, each row in its own document.
+func largePage(ctx context.Context, rows *mongo.Collection, filter, sort *Object, size, before int64) ([]*Object, int64, error) {
+	items := bson.A{bson.D{{Key: "$skip", Value: count(before)}}}
+	if size > 0 {
+		items = append(items, bson.D{{Key: "$limit", Value: count(size)}})
+	}
+	items = append(items, bson.D{{Key: "$project", Value: bson.D{{Key: positionField, Value: 1}}}})
+	pipeline := mongo.Pipeline{
+		{{Key: "$match", Value: Doc(filter)}},
+		{{Key: "$sort", Value: Doc(sort)}},
+		{{Key: "$facet", Value: bson.D{{Key: "items", Value: items}, {Key: "total", Value: bson.A{bson.D{{Key: "$count", Value: "n"}}}}}}},
+		{{Key: "$unwind", Value: bson.D{{Key: "path", Value: "$items"}, {Key: "preserveNullAndEmptyArrays", Value: true}}}},
+	}
+	for range pageReads {
+		answer, err := aggregated(ctx, rows, pipeline)
+		if err != nil {
+			return nil, 0, err
+		}
+		place, total := split(answer, "items")
+		var found []bson.D
+		for start := 0; start < len(place); start += rowsPerRead {
+			var versions bson.A
+			for _, row := range place[start:min(start+rowsPerRead, len(place))] {
+				versions = append(versions, unchanged(row))
+			}
+			part, err := wholeRows(ctx, rows, bson.D{{Key: "$or", Value: versions}}, nil)
+			if err != nil {
+				return nil, 0, err
+			}
+			found = append(found, part...)
+		}
+		if len(found) != len(place) {
+			continue
+		}
+		at := map[string]*Object{}
+		for _, doc := range found {
+			at[Text(FromBSON(Field(doc, "_id")))] = FromBSON(doc).(*Object)
+		}
+		out := make([]*Object, 0, len(place))
+		for _, row := range place {
+			out = append(out, at[Text(FromBSON(Field(row, "_id")))])
+		}
+		return out, total, nil
+	}
+	return nil, 0, errors.New("the rows of the page changed during each read")
+}
+
+// aggregated is every document of a pipeline.
+func aggregated(ctx context.Context, rows *mongo.Collection, pipeline any) ([]bson.D, error) {
+	call, cancel := Answered(ctx)
+	defer cancel()
+	cursor, err := rows.Aggregate(call, pipeline)
+	if err != nil {
+		return nil, err
+	}
+	var answer []bson.D
+	err = cursor.All(call, &answer)
+	return answer, err
+}
+
+// split is the rows and the count of an aggregate that ends with a `$facet` of both, its rows unwound.
+func split(answer []bson.D, branch string) ([]bson.D, int64) {
+	var total int64
+	if len(answer) > 0 {
+		if totals, ok := Field(answer[0], "total").(bson.A); ok && len(totals) > 0 {
+			if first, ok := totals[0].(bson.D); ok {
+				total, _ = Integer(Field(first, "n"))
+			}
+		}
+	}
+	var rows []bson.D
+	for _, doc := range answer {
+		if row, ok := Field(doc, branch).(bson.D); ok {
+			rows = append(rows, row)
+		}
+	}
+	return rows, total
+}
+
+// wholeRows are the rows a filter admits, with the fields of the projection, or whole without one.
+func wholeRows(ctx context.Context, rows *mongo.Collection, filter, projection bson.D) ([]bson.D, error) {
+	call, cancel := Answered(ctx)
+	defer cancel()
+	found := options.Find()
+	if projection != nil {
+		found.SetProjection(projection)
+	}
+	cursor, err := rows.Find(call, filter, found)
+	if err != nil {
+		return nil, err
+	}
+	var docs []bson.D
+	err = cursor.All(call, &docs)
+	return docs, err
+}

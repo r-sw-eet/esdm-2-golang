@@ -1,0 +1,56 @@
+package main
+
+import (
+	"context"
+	"slices"
+	"strings"
+	"testing"
+
+	"__MODULE__/esdm"
+	"__MODULE__/policies"
+)
+
+// A model with a policy and no read model.
+
+func TestPolicyWithoutReadModelsHasACursor(t *testing.T) {
+	const id = "policy_note_on_task_1"
+	x := starting(t)
+	x.put("/task/t0", "lab.task.task-added", map[string]any{"id": "t0"})
+	x.place()
+	head := x.head()
+	if cursor := x.cursor(id); head == nil || cursor == nil || *cursor != *head {
+		t.Fatalf("cursor %v, head %v", cursor, head)
+	}
+	registry := newRegistry(x.db())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		esdm.RunProjection(registry, x.a.store, id, func(event esdm.StoredEvent) error {
+			return policies.OnNoteOnTask(context.Background(), x.a.store, event)
+		}, policies.KeyNoteOnTask)
+	}()
+	t.Cleanup(func() { registry.Stopping().End(); <-done })
+	x.put("/task/t1", "lab.task.task-added", map[string]any{"id": "t1"})
+	eventually(t, "the cursor passes the note", func() bool {
+		cursor := x.cursor(id)
+		return cursor != nil && *cursor > *head+1
+	})
+	var notes [][2]string
+	for _, e := range x.events() {
+		if e.Type == "lab.note.note-written" {
+			by, _, _ := strings.Cut(e.Causation(), ":")
+			notes = append(notes, [2]string{e.Subject, by})
+		}
+	}
+	if !slices.Equal(notes, [][2]string{{"/note/t1", id}}) {
+		t.Fatalf("notes %v", notes)
+	}
+	status := x.ops("status").json()
+	var listed []any
+	for _, s := range status["subscriptions"].([]any) {
+		listed = append(listed, s.(map[string]any)["id"])
+	}
+	if !slices.Equal(listed, []any{id}) {
+		t.Fatalf("listed %v", listed)
+	}
+}

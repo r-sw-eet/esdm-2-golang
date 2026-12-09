@@ -1,0 +1,48 @@
+package esdm
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"net/http"
+	"slices"
+)
+
+// IsEventQlQueryTrue holds while the EventQL query, which projects into one boolean, is true.
+func IsEventQlQueryTrue(query string) Precondition {
+	return Precondition{Type: "isEventQlQueryTrue", Payload: map[string]string{"query": query}}
+}
+
+// Query is M1 `query`: the events an EventQL condition finds, oldest first.
+func (s *Store) Query(ctx context.Context, condition string) ([]StoredEvent, error) {
+	g := newGuard(ctx)
+	defer g.end()
+	response, err := s.send(g, methodQuery, "/api/v2/data/run-eventql-query", map[string]any{"query": "FROM e IN events WHERE " + condition + " PROJECT INTO e"})
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+	var events []StoredEvent
+	err = items(g, response.Body, func(read item) (bool, error) {
+		if read.Type != "row" {
+			return true, nil
+		}
+		var row struct {
+			Value StoredEvent `json:"value"`
+		}
+		if err := json.Unmarshal(read.Data, &row); err != nil {
+			return false, &StoreError{Status: http.StatusOK, Description: "a row that is no event: " + err.Error()}
+		}
+		events = append(events, row.Value)
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	position := func(e StoredEvent) int64 {
+		n, _ := Position(e.ID)
+		return n
+	}
+	slices.SortFunc(events, func(a, b StoredEvent) int { return cmp.Compare(position(a), position(b)) })
+	return events, nil
+}

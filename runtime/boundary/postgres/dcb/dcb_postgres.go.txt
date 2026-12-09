@@ -1,0 +1,76 @@
+package dcb
+
+import (
+	"context"
+
+	"__MODULE__/esdm"
+)
+
+// read is the stored events the selector finds, and the condition that none of them was appended after the read
+// position, taken before the read; the store judges it inside the transaction of the append, under its lock.
+func read(ctx context.Context, store *esdm.Store, selector []Clause) ([]Event, esdm.Precondition, error) {
+	clauses := []esdm.Clause{}
+	for _, c := range selector {
+		for _, data := range alternatives(c.Filter) {
+			clauses = append(clauses, esdm.Clause{Type: c.Type, Data: data})
+		}
+	}
+	reading("head")
+	head, err := store.Head(ctx)
+	if err != nil {
+		return nil, esdm.Precondition{}, err
+	}
+	after := int64(0)
+	if head != nil {
+		after = *head
+	}
+	reading("query")
+	found, err := store.Query(ctx, clauses)
+	if err != nil {
+		return nil, esdm.Precondition{}, err
+	}
+	return stored(found), esdm.Precondition{Clauses: clauses, After: after}, nil
+}
+
+// alternatives are the fields an event can hold to pass the filter, one object for each way; a way that contradicts
+// itself is left out.
+func alternatives(f Filter) []*esdm.Object {
+	switch {
+	case f.Any != nil:
+		var out []*esdm.Object
+		for _, part := range f.Any {
+			out = append(out, alternatives(part)...)
+		}
+		return out
+	case f.All != nil:
+		ways := []*esdm.Object{esdm.NewObject()}
+		for _, part := range f.All {
+			next := alternatives(part)
+			var joined []*esdm.Object
+			for _, way := range ways {
+				for _, more := range next {
+					if both, ok := merged(way, more); ok {
+						joined = append(joined, both)
+					}
+				}
+			}
+			ways = joined
+		}
+		return ways
+	}
+	return []*esdm.Object{esdm.NewObject(f.Field, f.Value)}
+}
+
+func merged(way, more *esdm.Object) (*esdm.Object, bool) {
+	out := esdm.NewObject()
+	for _, key := range way.Keys() {
+		out.Set(key, way.At(key))
+	}
+	for _, key := range more.Keys() {
+		if known, ok := out.Get(key); ok && !esdm.Same(known, more.At(key)) {
+			return nil, false
+		}
+		out.Set(key, more.At(key))
+	}
+	return out, true
+}

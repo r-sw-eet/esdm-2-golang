@@ -1,0 +1,88 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"net"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// The worker and the api as processes of their own, from their start to their end.
+
+func TestWorkerBeatsInTheReadStore(t *testing.T) {
+	x := starting(t)
+	startProcess(t, x.s, nil, "APP_ROLE=worker")
+	eventually(t, "a beat", func() bool { return x.beatAt() != nil })
+	first := *x.beatAt()
+	eventually(t, "the next beat", func() bool { return !x.beatAt().Equal(first) })
+	if between := x.beatAt().Sub(first); between < 8*time.Second || between >= 30*time.Second {
+		t.Fatalf("%s between two beats", between)
+	}
+}
+
+func TestOutageAtAnyStepIsWaitedOut(t *testing.T) {
+	x := starting(t)
+	mongo := newProxy(t, strings.TrimPrefix(mongoBase(), "mongodb://"))
+	var broken atomic.Int64
+	mongo.setRule(func(fromApp bool, part []byte) string {
+		write := fromApp && bytes.Contains(part, []byte("update\x00")) && bytes.Contains(part, []byte("subscriptions\x00"))
+		if write && broken.Add(1) <= 3 {
+			return "break"
+		}
+		return "pass"
+	})
+	behind := x.s
+	behind.mongoURL = "mongodb://" + mongo.address() + "/?appName=" + x.s.mongoDB
+	worker := startProcess(t, behind, nil, "APP_ROLE=worker")
+	from := time.Now()
+	for {
+		placed, err := x.a.registry.Placed(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if placed {
+			break
+		}
+		if worker.ended() {
+			t.Fatalf("the worker ended: %s", worker.text())
+		}
+		if time.Since(from) > 60*time.Second {
+			t.Fatalf("no documents: %s", worker.text())
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if broken.Load() < 3 {
+		t.Fatalf("%d writes broken", broken.Load())
+	}
+	rows, err := x.a.registry.All(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows {
+		if row.State != "running" {
+			t.Fatalf("%s is %s", row.ID, row.State)
+		}
+	}
+	if !strings.Contains(worker.text(), "not up yet") || worker.ended() {
+		t.Fatalf("log: %s", worker.text())
+	}
+}
+
+func TestPartThatCannotServeEndsTheProcess(t *testing.T) {
+	x := ready(t)
+	taken, err := net.Listen("tcp", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taken.Close()
+	_, port, _ := net.SplitHostPort(taken.Addr().String())
+	for _, cpus := range []string{"1", "2"} {
+		ended := runProcess(t, x.s, nil, "APP_ROLE=api", "APP_CPUS="+cpus, "HTTP_PORT="+port, "OPS_HEARTBEAT="+t.TempDir()+"/beat")
+		if ended.code != 1 {
+			t.Fatalf("%s cpus: exit %d: %s", cpus, ended.code, ended.log)
+		}
+	}
+}

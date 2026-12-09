@@ -1,0 +1,28 @@
+package main
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"__MODULE__/esdm"
+)
+
+func TestDeadFeedEndsTheWorker(t *testing.T) {
+	for _, how := range []string{"panicked", "returned"} {
+		stopping := esdm.NewEnded()
+		dead := func() {
+			time.Sleep(100 * time.Millisecond)
+			if how == "panicked" {
+				panic("dead")
+			}
+		}
+		other := func() { <-stopping.Done() }
+		began := time.Now()
+		refused := worked([]func(){dead, other}, stopping)
+		if refused == nil || refused.exit != 1 || !strings.Contains(refused.message, how) || time.Since(began) > 3*time.Second {
+			t.Fatalf("%s: %+v after %v", how, refused, time.Since(began))
+		}
+		stopping.End()
+	}
+}

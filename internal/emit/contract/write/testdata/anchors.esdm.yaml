@@ -1,0 +1,43 @@
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: renamed
+scope: { domain: accounts, boundedContext: identity, aggregate: user }
+data:
+  type: object
+  properties: { id: { type: string }, name: { type: string } }
+  required: [id, name]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: rename-user
+scope: { domain: accounts, boundedContext: identity, aggregate: user }
+data:
+  type: object
+  properties: { id: { type: string }, name: { type: string } }
+  required: [id, name]
+publishes: [renamed]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: read-model
+name: removals
+scope: { domain: accounts, boundedContext: identity }
+paradigm: tabular
+schema:
+  type: object
+  properties: { id: { type: string }, email: { type: string } }
+  required: [id, email]
+projections:
+  - { boundedContext: identity, aggregate: user, event: removed, rule: Keep the row. }
+---
+apiVersion: schema.esdm.io/core/v1
+kind: read-model
+name: names
+scope: { domain: accounts, boundedContext: identity }
+paradigm: tabular
+schema:
+  type: object
+  properties: { id: { type: string }, name: { type: string } }
+  required: [id, name]
+projections:
+  - { boundedContext: identity, aggregate: user, event: renamed, rule: Keep the row. }
+  - { boundedContext: identity, aggregate: user, event: registered, rule: Keep the row. }

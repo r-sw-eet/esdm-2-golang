@@ -1,0 +1,661 @@
+package process_test
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+
+	"library/esdm"
+	"library/process"
+)
+
+const deadline = "2099-02-01T00:00:00.000Z"
+
+// firing is the firing of `remind`, computed from the record as it is stored now.
+func firing(t *testing.T, s *Stage, arming string) (*process.Step, process.Guard) {
+	t.Helper()
+	instance := s.Instance()
+	next, err := process.OnTimer(s.Acts, instance, "remind", arming)
+	if err != nil || next == nil {
+		t.Fatalf("no firing: %v", err)
+	}
+	return next, process.TimerGuard(instance.Position, "remind", arming)
+}
+
+func commit(t *testing.T, s *Stage, next *process.Step, guard process.Guard) bool {
+	t.Helper()
+	applied, err := process.Commit(s.Rows(), next, guard)
+	if err != nil {
+		t.Fatalf("a commit: %v", err)
+	}
+	return applied
+}
+
+func counted(record map[string]any) bool {
+	return has(record, "stepFailures") || has(record, "failingStep")
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func want(t *testing.T, what string, got, wanted any) {
+	t.Helper()
+	if !same(got, wanted) {
+		t.Fatalf("%s: got %s, want %s", what, text(got), text(wanted))
+	}
+}
+
+// blueprint-test: R3-2.failed-first-event-zero-is-applied-on-retry
+func TestFailedFirstEventZeroIsAppliedOnRetry(t *testing.T) {
+	RecordPauses()
+	s := NewStage(t)
+	s.Acts.Steps.Set([]Does{Boom()}, Works)
+	must(t, s.Feed(opened(0)))
+	record := s.Read()
+	want(t, "position, deadline, runs", []any{record["position"], record["state"].(map[string]any)["deadline"], s.Acts.Stepped()}, []any{0, deadline, 2})
+	if counted(record) {
+		t.Fatal(text(record))
+	}
+}
+
+// blueprint-test: R3-2.halted-first-event-zero-keeps-no-position
+func TestHaltedFirstEventZeroKeepsNoPosition(t *testing.T) {
+	RecordPauses()
+	s := NewStage(t)
+	s.Acts.Steps.Set([]Does{Boom(), Boom(), Boom()}, Works)
+	must(t, s.Feed(opened(0)))
+	record := s.Read()
+	want(t, "position, attempts", []any{record["position"], record["halted"].(map[string]any)["attempts"]}, []any{-1, 3})
+	s.Retry()
+	s.Quiet()
+	record = s.Read()
+	want(t, "position, deadline, halted", []any{record["position"], record["state"].(map[string]any)["deadline"], record["halted"]}, []any{0, deadline, nil})
+	if has(record, "parked") || len(s.Parked()) > 0 {
+		t.Fatal(text(record))
+	}
+}
+
+// blueprint-test: R3-2.missing-position-reads-as-minus-one
+func TestMissingPositionReadsAsMinusOne(t *testing.T) {
+	s := NewStage(t)
+	s.Put(without(base(), "position"))
+	must(t, s.Feed(renewed(0)))
+	record := s.Read()
+	remind := record["timers"].(map[string]any)["remind"].(map[string]any)
+	want(t, "position, due", []any{record["position"], remind["due"]}, []any{0, "2099-01-01T00:00:00.000Z"})
+}
+
+// blueprint-test: R3-12.another-step-starts-at-one
+func TestAnotherStepStartsAtOne(t *testing.T) {
+	RecordPauses()
+	s := NewStage(t)
+	s.Put(base(field("stepFailures", int64(2)), field("failingStep", "timer:remind:a1")))
+	s.Acts.Steps.Set([]Does{Boom(), Boom()}, Works)
+	must(t, s.Feed(renewed(7)))
+	record := s.Read()
+	want(t, "position, halted, runs", []any{record["position"], record["halted"], s.Acts.Stepped()}, []any{7, nil, 3})
+	if counted(record) {
+		t.Fatal(text(record))
+	}
+}
+
+// blueprint-test: R6-1.stale-step-keeps-queued-command
+func TestStaleStepKeepsQueuedCommand(t *testing.T) {
+	s := NewStage(t)
+	s.Put(base(field("position", int64(10))))
+	read := s.Instance()
+	first, second := step(t, s.Acts, read, overdue(11)), step(t, s.Acts, read, renewed(12))
+	if !commit(t, s, first, process.EventGuard(11)) || !commit(t, s, second, process.EventGuard(12)) {
+		t.Fatal("a commit missed")
+	}
+	record := s.Read()
+	want(t, "position, outbox", []any{record["position"], outboxIDs(record)}, []any{12, []string{"loan-watch:l1:11:0"}})
+}
+
+// blueprint-test: R6-1.stale-step-resends-nothing
+func TestStaleStepResendsNothing(t *testing.T) {
+	s := NewStage(t)
+	s.Put(base(field("outbox", bson.A{charge()})))
+	stale := step(t, s.Acts, s.Instance(), renewed(13))
+	s.Tick()
+	want(t, "sent", s.Acts.IDs(), []string{"loan-watch:l1:1:0"})
+	if !commit(t, s, stale, process.EventGuard(13)) {
+		t.Fatal("the commit missed")
+	}
+	record := s.Read()
+	want(t, "position, outbox", []any{record["position"], len(outboxIDs(record))}, []any{13, 0})
+}
+
+// blueprint-test: R6-1.applied-step-is-refused
+func TestAppliedStepIsRefused(t *testing.T) {
+	s := NewStage(t)
+	s.Put(base(field("position", int64(10))))
+	stale := step(t, s.Acts, s.Instance(), overdue(12))
+	for _, position := range []int64{12, 13} {
+		s.Put(base(field("position", position)))
+		before := s.Read()
+		if commit(t, s, stale, process.EventGuard(12)) {
+			t.Fatalf("the commit on position %d applied", position)
+		}
+		want(t, "the record", s.Read(), before)
+	}
+}
+
+// blueprint-test: R6-1.stale-timer-step-fires-nothing
+func TestStaleTimerStepFiresNothing(t *testing.T) {
+	s := NewStage(t)
+	s.Put(base(field("position", int64(10)), field("timers", bson.D{field("remind", due())})))
+	stale, guard := firing(t, s, "a1")
+	must(t, s.Feed(held(11)))
+	if commit(t, s, stale, guard) {
+		t.Fatal("the stale firing applied")
+	}
+	record := s.Read()
+	remind := record["timers"].(map[string]any)["remind"].(map[string]any)
+	want(t, "position, heldFor, arming", []any{record["position"], record["state"].(map[string]any)["heldFor"], remind["armingId"]}, []any{11, "r2", "a1"})
+	want(t, "outbox", len(outboxIDs(record)), 0)
+}
+
+// blueprint-test: R6-1.steps-are-guarded-on-the-real-store
+func TestStepsAreGuardedOnTheRealStore(t *testing.T) {
+	s := NewStage(t)
+	ctx := context.Background()
+	s.Put(base())
+	fromBase := step(t, s.Acts, s.Instance(), renewed(2))
+	_, err := s.Rows().UpdateOne(ctx, bson.D{field("_id", "l1")}, bson.D{field("$push", bson.D{field("outbox", charge())})})
+	must(t, err)
+	if !commit(t, s, fromBase, process.EventGuard(2)) {
+		t.Fatal("the commit missed")
+	}
+	want(t, "outbox", outboxIDs(s.Read()), []string{"loan-watch:l1:1:0"})
+
+	for _, moved := range []bson.E{field("position", int64(5)), field("halted", halt())} {
+		s.Put(base(moved))
+		before := s.Read()
+		if commit(t, s, fromBase, process.EventGuard(2)) {
+			t.Fatalf("the commit on %s applied", moved.Key)
+		}
+		want(t, "the record", s.Read(), before)
+	}
+
+	s.Put(base(field("timers", bson.D{field("remind", due())})))
+	stale, guard := firing(t, s, "a1")
+	s.Put(base(field("timers", bson.D{field("remind", bson.D{field("armingId", "a9"), field("due", "2020-01-01T00:00:00.000Z")})})))
+	before := s.Read()
+	if commit(t, s, stale, guard) {
+		t.Fatal("the stale firing applied")
+	}
+	want(t, "the record", s.Read(), before)
+}
+
+// blueprint-test: R6-1.rival-first-step-is-kept
+func TestRivalFirstStepIsKept(t *testing.T) {
+	s := NewStage(t)
+	first, second := step(t, s.Acts, nil, opened(1)), step(t, s.Acts, nil, opened(1))
+	if !commit(t, s, first, process.EventGuard(1)) {
+		t.Fatal("the first commit missed")
+	}
+	if commit(t, s, second, process.EventGuard(1)) {
+		t.Fatal("the second commit applied")
+	}
+	record := s.Read()
+	remind := record["timers"].(map[string]any)["remind"].(map[string]any)
+	want(t, "position, arming", []any{record["position"], remind["armingId"]}, []any{1, first.Instance.Timers["remind"].ArmingID})
+	count, err := s.Rows().CountDocuments(context.Background(), bson.D{})
+	must(t, err)
+	want(t, "records", count, 1)
+}
+
+// haltsInTheStep: another worker halts the instance after this one has read it and before it commits.
+func haltsInTheStep(t *testing.T, s *Stage) {
+	s.Acts.InStep(func() {
+		_, err := s.Rows().UpdateOne(context.Background(), bson.D{field("_id", "l1")}, bson.D{field("$set", bson.D{field("halted", halt())})})
+		if err != nil {
+			t.Errorf("a halt: %v", err)
+		}
+	})
+}
+
+// blueprint-test: R6-2a.event-on-a-halted-instance-is-parked
+func TestEventOnAHaltedInstanceIsParked(t *testing.T) {
+	s := NewStage(t)
+	s.Put(base())
+	haltsInTheStep(t, s)
+	must(t, s.Feed(renewed(2)))
+	record := s.Read()
+	want(t, "position, halted, parked", []any{record["position"], record["halted"], record["parked"]}, []any{1, halt(), true})
+	var entry bson.D
+	must(t, s.Inbox().FindOne(context.Background(), bson.D{}).Decode(&entry))
+	event := renewed(2)
+	wanted := bson.D{field("_id", "l1:2"), field("instance", "l1"), field("position", int64(2)), field("event", bson.D{field("id", event.ID),
+		field("position", event.Position), field("type", event.Type), field("time", event.Time), field("data", esdm.Doc(event.Data))})}
+	want(t, "the entry", entry, wanted)
+	must(t, s.Feed(renewed(3)))
+	want(t, "parked", s.Parked(), []string{"l1:2", "l1:3"})
+}
+
+// blueprint-test: R6-2a.timer-on-a-halted-instance-fires-nothing
+func TestTimerOnAHaltedInstanceFiresNothing(t *testing.T) {
+	s := NewStage(t)
+	s.Put(base(field("timers", bson.D{field("remind", due())}), field("nextDue", "2020-01-01T00:00:00.000Z")))
+	haltsInTheStep(t, s)
+	s.Tick()
+	record := s.Read()
+	want(t, "runs", s.Acts.Stepped(), 1)
+	remind := record["timers"].(map[string]any)["remind"].(map[string]any)
+	want(t, "arming, halted, outbox", []any{remind["armingId"], record["halted"], len(outboxIDs(record))}, []any{"a1", halt(), 0})
+}
+
+// blueprint-test: R6-2b.two-workers-fire-one-arming-once
+func TestTwoWorkersFireOneArmingOnce(t *testing.T) {
+	s := NewStage(t)
+	s.Put(base(field("timers", bson.D{field("remind", due())})))
+	first, guard := firing(t, s, "a1")
+	second, _ := firing(t, s, "a1")
+	if !commit(t, s, first, guard) || commit(t, s, second, guard) {
+		t.Fatal("not one commit of two")
+	}
+	want(t, "outbox", outboxIDs(s.Read()), []string{"loan-watch:l1:a1:0"})
+}
+
+// blueprint-test: R6-2c.lost-races-end-transient
+func TestLostRacesEndTransient(t *testing.T) {
+	s := NewStage(t)
+	s.Put(base())
+	// The record of a rival holds position 2 under a unique index, so every commit of this step loses.
+	s.Put(base(field("_id", "rival"), field("position", int64(2))))
+	_, err := s.Rows().Indexes().CreateOne(context.Background(), mongo.IndexModel{Keys: bson.D{field("position", 1)}, Options: options.Index().SetUnique(true)})
+	must(t, err)
+	s.Store.Taken("update")
+	err = s.Feed(renewed(2))
+	if err == nil || !esdm.Classify(err).IsTransient() {
+		t.Fatalf("not a transient failure: %v", err)
+	}
+	want(t, "commits", len(s.Store.Taken("update")), 16)
+	record := s.Read()
+	want(t, "position, halted", []any{record["position"], record["halted"]}, []any{1, nil})
+	if counted(record) {
+		t.Fatal(text(record))
+	}
+}
+
+// blueprint-test: R6-2d.new-record-has-halted-and-outbox
+func TestNewRecordHasHaltedAndOutbox(t *testing.T) {
+	s := NewStage(t)
+	must(t, s.Feed(opened(1)))
+	record := s.Read()
+	if !has(record, "halted") || record["halted"] != nil {
+		t.Fatal(text(record))
+	}
+	want(t, "outbox, position", []any{record["outbox"], record["position"]}, []any{[]any{}, 1})
+}
+
+// blueprint-test: R6-2e.legacy-halted-false-stays-as-stored
+func TestLegacyHaltedFalseStaysAsStored(t *testing.T) {
+	s := NewStage(t)
+	s.Put(base(field("halted", false)))
+	must(t, s.Feed(renewed(2)))
+	record := s.Read()
+	want(t, "position, halted", []any{record["position"], record["halted"]}, []any{2, false})
+}
+
+// blueprint-test: R6-2e.revived-instance-keeps-unsent-commands
+func TestRevivedInstanceKeepsUnsentCommands(t *testing.T) {
+	s := NewStage(t)
+	s.Put(base(field("retired", true), field("retiredAt", int64(1)), field("outbox", bson.A{charge()}), field("failures", int64(2))))
+	revived := step(t, s.Acts, s.Instance(), opened(2))
+	if !commit(t, s, revived, process.EventGuard(2)) {
+		t.Fatal("the commit missed")
+	}
+	record := s.Read()
+	want(t, "position, retired, outbox, failures", []any{record["position"], record["retired"], record["outbox"], record["failures"]},
+		[]any{2, false, bson.A{charge()}, 2})
+}
+
+// blueprint-test: R6-2f.timer-fires-on-record-without-position
+func TestTimerFiresOnRecordWithoutPosition(t *testing.T) {
+	s := NewStage(t)
+	s.Put(without(base(field("timers", bson.D{field("remind", due())})), "position"))
+	first, guard := firing(t, s, "a1")
+	if !commit(t, s, first, guard) {
+		t.Fatal("the firing missed")
+	}
+	want(t, "outbox", outboxIDs(s.Read()), []string{"loan-watch:l1:a1:0"})
+	s.Tick()
+	want(t, "sent", s.Acts.IDs(), []string{"loan-watch:l1:a1:0"})
+	if commit(t, s, first, guard) {
+		t.Fatal("the second firing applied")
+	}
+}
+
+// blueprint-test: R6-3.step-forgives-only-its-own-count
+func TestStepForgivesOnlyItsOwnCount(t *testing.T) {
+	s := NewStage(t)
+	s.Put(base(field("stepFailures", int64(2)), field("failingStep", "timer:remind:a1")))
+	must(t, s.Feed(renewed(2)))
+	record := s.Read()
+	want(t, "position, count, step", []any{record["position"], record["stepFailures"], record["failingStep"]}, []any{2, 2, "timer:remind:a1"})
+	s.Put(base(field("stepFailures", int64(1)), field("failingStep", "event:2")))
+	must(t, s.Feed(renewed(2)))
+	record = s.Read()
+	if record["position"] != 2.0 || counted(record) {
+		t.Fatal(text(record))
+	}
+}
+
+// blueprint-test: R6-3.failed-step-keeps-a-queued-command
+func TestFailedStepKeepsAQueuedCommand(t *testing.T) {
+	RecordPauses()
+	s := NewStage(t)
+	s.Put(base())
+	s.Acts.Steps.Set([]Does{Boom()}, Works)
+	var mu sync.Mutex
+	runs, afterTheFailure := 0, map[string]any(nil)
+	s.Acts.InStep(func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if runs++; runs == 1 {
+			_, err := s.Rows().UpdateOne(context.Background(), bson.D{field("_id", "l1")}, bson.D{field("$push", bson.D{field("outbox", charge())})})
+			if err != nil {
+				t.Errorf("a command: %v", err)
+			}
+			return
+		}
+		afterTheFailure = s.Read()
+	})
+	s.Acts.Sends.Set(nil, Away())
+	must(t, s.Feed(renewed(2)))
+	mu.Lock()
+	failed := afterTheFailure
+	mu.Unlock()
+	want(t, "after the failure", []any{failed["stepFailures"], outboxIDs(failed)}, []any{1, []string{"loan-watch:l1:1:0"}})
+	record := s.Read()
+	want(t, "position, outbox", []any{record["position"], outboxIDs(record)}, []any{2, []string{"loan-watch:l1:1:0"}})
+	if counted(record) {
+		t.Fatal(text(record))
+	}
+}
+
+// blueprint-test: R5-3.step-count-survives-a-store-outage
+func TestStepCountSurvivesAStoreOutage(t *testing.T) {
+	RecordPauses()
+	s := NewStage(t)
+	s.Put(base())
+	s.Acts.Steps.Set(nil, Boom())
+	// Two losses, as a driver may repeat a write once by itself.
+	s.Store.Lose(t, []string{"update"}, 2)
+	must(t, s.Feed(renewed(2)))
+	record := s.Read()
+	want(t, "count, attempts, runs", []any{record["stepFailures"], record["halted"].(map[string]any)["attempts"], s.Acts.Stepped()}, []any{3, 3, 3})
+}
+
+// blueprint-test: R6-6.step-throw-counts-on-instance
+func TestStepThrowCountsOnInstance(t *testing.T) {
+	RecordPauses()
+	s := NewStage(t)
+	s.Put(base())
+	s.Acts.Steps.Set(nil, Panics)
+	must(t, s.Feed(renewed(2)))
+	record := s.Read()
+	want(t, "count, step, position", []any{record["stepFailures"], record["failingStep"], record["position"]}, []any{3, "event:2", 1})
+	halted := record["halted"].(map[string]any)
+	want(t, "attempts, event", []any{halted["attempts"], halted["event"].(map[string]any)["id"]}, []any{3, "2"})
+	if !strings.Contains(halted["error"].(string), "boom") {
+		t.Fatal(text(record))
+	}
+	want(t, "parked", s.Parked(), []string{"l1:2"})
+}
+
+// blueprint-test: R6-6.stop-in-a-step-is-not-counted
+func TestStopInAStepIsNotCounted(t *testing.T) {
+	RecordPauses()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	stop := context.Cause(ctx)
+	s := NewStage(t)
+	s.Put(base(field("outbox", bson.A{charge()})))
+	s.Acts.Steps.Set([]Does{Fails(stop)}, Works)
+	if err := s.Feed(renewed(2)); err == nil || !esdm.Classify(err).IsTransient() {
+		t.Fatalf("the stop did not pass to the lane as transient: %v", err)
+	}
+	untouched := func(record map[string]any) bool {
+		return !counted(record) && !has(record, "failures") && record["halted"] == nil
+	}
+	if record := s.Read(); !untouched(record) {
+		t.Fatal(text(record))
+	}
+	s.Acts.Sends.Set([]Does{Fails(stop)}, Works)
+	s.Tick()
+	if record := s.Read(); !untouched(record) || len(outboxIDs(record)) != 1 {
+		t.Fatal(text(record))
+	}
+	s.Quiet()
+	want(t, "sends, outbox", []any{len(s.Acts.IDs()), len(outboxIDs(s.Read()))}, []any{2, 0})
+}
+
+// blueprint-test: R6-6.unreadable-error-has-the-fixed-text
+func TestUnreadableErrorHasTheFixedText(t *testing.T) {
+	RecordPauses()
+	s := NewStage(t)
+	s.Put(base())
+	s.Acts.Steps.Set(nil, Unreadable)
+	must(t, s.Feed(renewed(2)))
+	s.Put(base(field("_id", "l2"), field("outbox", bson.A{charge()})))
+	s.Acts.Sends.Set(nil, Unreadable)
+	s.Quiet()
+	for _, instance := range []string{"l1", "l2"} {
+		halted, _ := s.Record(instance)["halted"].(map[string]any)
+		want(t, instance, []any{halted["attempts"], halted["error"]}, []any{3, "unreadable error"})
+	}
+}
+
+// blueprint-test: R6-6.refused-commit-counts-on-instance
+func TestRefusedCommitCountsOnInstance(t *testing.T) {
+	RecordPauses()
+	s := NewStage(t)
+	s.Put(base())
+	s.Refuses(bson.D{field("position", bson.D{field("$ne", int64(2))})})
+	must(t, s.Feed(renewed(2)))
+	record := s.Read()
+	want(t, "position, count, step", []any{record["position"], record["stepFailures"], record["failingStep"]}, []any{1, 3, "event:2"})
+	halted := record["halted"].(map[string]any)
+	want(t, "attempts, event, parked", []any{halted["attempts"], halted["event"].(map[string]any)["id"], s.Parked()}, []any{3, "2", []string{"l1:2"}})
+
+	s.Refuses(bson.D{field("$or", bson.A{bson.D{field("_id", bson.D{field("$ne", "t1")})}, bson.D{field("timers.remind", bson.D{field("$exists", true)})}})})
+	for _, id := range []string{"t1", "t2"} {
+		s.Put(base(field("_id", id), field("state", bson.D{field("id", id)}), field("timers", bson.D{field("remind", due())}),
+			field("nextDue", "2020-01-01T00:00:00.000Z")))
+	}
+	for range 4 {
+		s.Tick()
+	}
+	refused := s.Record("t1")
+	halted = refused["halted"].(map[string]any)
+	want(t, "attempts, type", []any{halted["attempts"], halted["event"].(map[string]any)["type"]}, []any{3, "timer:remind"})
+	want(t, "arming", refused["timers"].(map[string]any)["remind"].(map[string]any)["armingId"], "a1")
+	want(t, "sent", s.Acts.IDs(), []string{"loan-watch:t2:a1:0"})
+}
+
+// blueprint-test: R6-6.refused-count-goes-to-the-subscription
+func TestRefusedCountGoesToTheSubscription(t *testing.T) {
+	RecordPauses()
+	s := NewStage(t)
+	s.Refuses(bson.D{field("_id", bson.D{field("$ne", "l1")})})
+	err := s.Feed(opened(1))
+	if err == nil || esdm.Classify(err).IsTransient() {
+		t.Fatalf("not a failure that counts: %v", err)
+	}
+	if record := s.Read(); record != nil {
+		t.Fatal(text(record))
+	}
+}
+
+// blueprint-test: R6-6.unreadable-record-holds-up-nobody
+func TestUnreadableRecordHoldsUpNobody(t *testing.T) {
+	RecordPauses()
+	s := NewStage(t)
+	s.Put(without(base(field("_id", "bad"), field("timers", bson.D{field("remind", nil)})), "nextDue"))
+	s.Put(base(field("_id", "owes"), field("outbox", bson.A{charge()})))
+	s.Put(base(field("_id", "late"), field("state", bson.D{field("id", "late")}), field("timers", bson.D{field("remind", due())}),
+		field("nextDue", "2020-01-01T00:00:00.000Z")))
+	must(t, process.Prepare(context.Background(), s.Store.DB, NAME))
+	s.Quiet()
+	sent := s.Acts.IDs()
+	slices.Sort(sent)
+	want(t, "sent", sent, []string{"loan-watch:l1:1:0", "loan-watch:late:a1:0"})
+	halts := s.Halts()
+	if len(halts) != 1 {
+		t.Fatalf("halts: %s", text(halts))
+	}
+	first := halts[0].(map[string]any)
+	want(t, "instance, attempts", []any{first["instance"], first["attempts"]}, []any{"bad", 3})
+}
+
+// blueprint-test: P0006-4.replayed-feed-changes-nothing
+func TestReplayedFeedChangesNothing(t *testing.T) {
+	s := NewStage(t)
+	events := func() []process.FeedEvent { return []process.FeedEvent{opened(1), overdue(2), returned(3)} }
+	for _, event := range events() {
+		must(t, s.Feed(event))
+	}
+	s.Quiet()
+	before, sent := s.Read(), s.Acts.IDs()
+	want(t, "retired, sent", []any{before["retired"], len(sent)}, []any{true, 2})
+	for _, event := range events() {
+		must(t, s.Feed(event))
+	}
+	s.Quiet()
+	want(t, "record, sent", []any{s.Read(), s.Acts.IDs()}, []any{before, sent})
+}
+
+// blueprint-test: R7-16.null-date-cancels-the-arming
+func TestNullDateCancelsTheArming(t *testing.T) {
+	log := Recorded()
+	s := NewStage(t)
+	s.Put(base(field("timers", bson.D{field("remind", due())}), field("nextDue", "2020-01-01T00:00:00.000Z")))
+	event := renewed(2)
+	event.Data.Set("remindAt", nil)
+	must(t, s.Feed(event))
+	record := s.Read()
+	want(t, "position, timers, nextDue", []any{record["position"], record["timers"], record["nextDue"]}, []any{2, map[string]any{}, nil})
+	warnings := 0
+	for _, line := range log.Lines() {
+		if strings.Contains(line, "WARN") && strings.Contains(line, "remind") {
+			warnings++
+		}
+	}
+	if warnings != 1 {
+		t.Fatalf("%d warnings: %q", warnings, log.Lines())
+	}
+	s.Tick()
+	want(t, "sent", s.Acts.IDs(), []string{})
+}
+
+// blueprint-test: S7.tick-loads-only-due-instances
+func TestTickLoadsOnlyDueInstances(t *testing.T) {
+	s := NewStage(t)
+	ctx := context.Background()
+	must(t, process.Prepare(ctx, s.Store.DB, NAME))
+	var many []any
+	for n := range 500 {
+		far := bson.D{field("armingId", "f"), field("due", "2099-01-01T00:00:00.000Z")}
+		many = append(many, base(field("_id", fmt.Sprintf("far%d", n)), field("timers", bson.D{field("remind", far)}),
+			field("nextDue", "2099-01-01T00:00:00.000Z")))
+	}
+	_, err := s.Rows().InsertMany(ctx, many)
+	must(t, err)
+	s.Put(base(field("timers", bson.D{field("remind", due())}), field("nextDue", "2020-01-01T00:00:00.000Z")))
+	must(t, s.Store.DB.RunCommand(ctx, bson.D{field("profile", 2)}).Err())
+	s.Tick()
+	must(t, s.Store.DB.RunCommand(ctx, bson.D{field("profile", 0)}).Err())
+	cursor, err := s.Store.DB.Collection("system.profile").Find(ctx, bson.D{field("op", "query"), field("ns", bson.D{field("$regex", "pm_loan_watch$")})})
+	must(t, err)
+	var reads []bson.D
+	must(t, cursor.All(ctx, &reads))
+	loaded, examined := int64(0), []int64{}
+	for _, read := range reads {
+		command, _ := esdm.Field(read, "command").(bson.D)
+		if !esdm.HasField(command, "projection") {
+			n, _ := esdm.Integer(esdm.Field(read, "nreturned"))
+			loaded += n
+		}
+		n, _ := esdm.Integer(esdm.Field(read, "docsExamined"))
+		examined = append(examined, n)
+	}
+	if loaded > 2 || len(slices.DeleteFunc(slices.Clone(examined), func(n int64) bool { return n <= 10 })) > 1 {
+		t.Fatalf("%d records loaded, documents examined by the reads: %v", loaded, examined)
+	}
+	want(t, "sent", s.Acts.IDs(), []string{"loan-watch:l1:a1:0"})
+}
+
+// blueprint-test: P1002-12.send-count-survives-a-restart
+func TestSendCountSurvivesARestart(t *testing.T) {
+	RecordPauses()
+	s := NewStage(t)
+	s.Put(base(field("outbox", bson.A{charge()}), field("failures", int64(2))))
+	s.Acts.Sends.Set(nil, Boom())
+	s.Quiet()
+	again := s.Another()
+	s.QuietOf(again)
+	record := s.Read()
+	halted := record["halted"].(map[string]any)
+	want(t, "sends, attempts, command", []any{len(s.Acts.IDs()), halted["attempts"], halted["command"].(map[string]any)["id"]},
+		[]any{1, 3, "loan-watch:l1:1:0"})
+}
+
+// blueprint-test: R7-9.waiting-instances-starve-nobody
+func TestWaitingInstancesStarveNobody(t *testing.T) {
+	PausesLast(600 * time.Second)
+	s := NewStage(t)
+	waiting := process.TickPage
+	var many []any
+	for n := range waiting {
+		many = append(many, base(field("_id", fmt.Sprintf("a%04d", n)), field("outbox", bson.A{chargeAs(fmt.Sprintf("w%d", n))})))
+	}
+	_, err := s.Rows().InsertMany(context.Background(), many)
+	must(t, err)
+	s.Acts.Sends.Set(nil, Away())
+	s.Tick()
+	want(t, "sent", len(s.Acts.IDs()), waiting)
+	s.Acts.Sends.Set(nil, Works)
+	s.Put(base(field("_id", "z1"), field("outbox", bson.A{chargeAs("z-last")})))
+	s.Put(base(field("_id", "z2"), field("state", bson.D{field("id", "z2")}), field("timers", bson.D{field("remind", due())}),
+		field("nextDue", "2020-01-01T00:00:00.000Z")))
+	s.Acts.ClearSent()
+	s.Tick()
+	sent := s.Acts.IDs()
+	slices.Sort(sent)
+	want(t, "sent", sent, []string{"loan-watch:z2:a1:0", "z-last"})
+	want(t, "timers", s.Record("z2")["timers"], map[string]any{})
+}
+
+// blueprint-test: R3-10.halted-false-is-live
+func TestHaltedFalseIsLive(t *testing.T) {
+	s := NewStage(t)
+	s.Put(base(field("_id", "owes"), field("halted", false), field("outbox", bson.A{charge()})))
+	s.Put(base(field("_id", "idle"), field("halted", false)))
+	want(t, "halts", s.Halts(), []any{})
+	s.Tick()
+	must(t, s.Feed(of("idle", renewed(9))))
+	var commands []string
+	for _, sent := range s.Acts.SentCommands() {
+		commands = append(commands, sent.Command)
+	}
+	want(t, "commands", commands, []string{"charge-fine"})
+	idle := s.Record("idle")
+	if idle["position"] != 9.0 || has(idle, "parked") {
+		t.Fatal(text(idle))
+	}
+}

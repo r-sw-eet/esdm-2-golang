@@ -1,0 +1,226 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+
+	"__MODULE__/esdm"
+)
+
+const cwRows1 = "users_1"
+
+// cwGet is what the routes of the app answer to a GET.
+func cwGet(t *testing.T, a *app, path string) (int, *esdm.Object, string) {
+	t.Helper()
+	server := httptest.NewServer(router(a))
+	defer server.Close()
+	response, err := http.Get(server.URL + path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	text, _ := io.ReadAll(response.Body)
+	parsed, _ := esdm.ParseJSON(text)
+	o, _ := parsed.(*esdm.Object)
+	return response.StatusCode, o, string(text)
+}
+
+// cwOps runs the repair CLI in this process and gives its exit code and what it printed.
+func cwOps(t *testing.T, args ...string) (int, string) {
+	t.Helper()
+	read, write, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout := os.Stdout
+	os.Stdout = write
+	code := opsMain(args)
+	os.Stdout = stdout
+	_ = write.Close()
+	out, _ := io.ReadAll(read)
+	return code, string(out)
+}
+
+func cwFacts(t *testing.T, a *app, until int64) {
+	t.Helper()
+	ctx := context.Background()
+	for {
+		head, err := a.store.Head(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if head != nil && *head >= until {
+			return
+		}
+		if err := a.store.Append(ctx, "/row/1", []esdm.Written{{Type: "test.row.a", Payload: esdm.NewObject()}}, nil, "c", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestUndeclaredSubscriptionIsNotListed(t *testing.T) {
+	a := cwApp(t, true)
+	ctx := context.Background()
+	rows := a.db().Collection(esdm.Subscriptions)
+	old := bson.D{{Key: "_id", Value: "old_rows_1"}, {Key: "position", Value: int64(1)}, {Key: "state", Value: "halted"}, {Key: "event_id", Value: "1"},
+		{Key: "event_type", Value: "t"}, {Key: "error", Value: "x"}, {Key: "attempts", Value: 3}}
+	if _, err := rows.InsertOne(ctx, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rows.DeleteOne(ctx, bson.D{{Key: "_id", Value: cwRows1}}); err != nil {
+		t.Fatal(err)
+	}
+	_, health, healthText := cwGet(t, a, "/health")
+	_, listed, listedText := cwGet(t, a, "/health/subscriptions")
+	code, status := cwOps(t, "status")
+	for _, text := range []string{healthText, listedText, status} {
+		if strings.Contains(text, "old_rows_1") {
+			t.Errorf("listed: %s", text)
+		}
+	}
+	if code != 0 || esdm.Text(health.At("haltedSubscriptions")) != "[]" || esdm.Text(health.At("status").(*esdm.Object).At("subscriptions")) != `"OK"` {
+		t.Errorf("ops status %d; health %s", code, healthText)
+	}
+	var ids []string
+	for _, s := range listed.At("subscriptions").([]any) {
+		entry := s.(*esdm.Object)
+		ids = append(ids, entry.At("id").(string))
+		if entry.At("state") != "running" {
+			t.Errorf("not running: %s", esdm.Text(entry))
+		}
+	}
+	var declared []string
+	for _, s := range subscriptions {
+		declared = append(declared, s.id)
+	}
+	slices.Sort(declared)
+	if !slices.Equal(ids, declared) {
+		t.Errorf("listed %v, declared %v", ids, declared)
+	}
+}
+
+// cwWrapped is an error with a cause of its own, as a store client gives one.
+type cwWrapped struct {
+	message string
+	cause   error
+}
+
+func (w cwWrapped) Error() string { return w.message }
+func (w cwWrapped) Unwrap() error { return w.cause }
+
+func TestHaltTextNamesTheRootCause(t *testing.T) {
+	esdm.Pause = func(time.Duration) {}
+	a := cwApp(t, true)
+	cwFacts(t, a, 0)
+	registry := newRegistry(a.db())
+	defer registry.Stopping().End()
+	fails := func(esdm.StoredEvent) error {
+		return cwWrapped{"event store refused", errors.New("schema conflict: amount is missing")}
+	}
+	go esdm.RunProjection(registry, a.store, cwRows1, fails, func(esdm.StoredEvent) *string { return new("row") })
+	var shown string
+	cwEventually(t, "a halt", func() bool {
+		_, health, _ := cwGet(t, a, "/health")
+		halted, _ := health.At("haltedSubscriptions").([]any)
+		if len(halted) == 0 || halted[0].(*esdm.Object).At("id") != cwRows1 {
+			return false
+		}
+		shown, _ = halted[0].(*esdm.Object).At("error").(string)
+		return true
+	})
+	var stored bson.M
+	if err := a.db().Collection(esdm.Subscriptions).FindOne(context.Background(), bson.D{{Key: "_id", Value: cwRows1}}).Decode(&stored); err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range []string{stored["error"].(string), shown} {
+		if !strings.Contains(text, "event store refused") || !strings.Contains(text, "schema conflict: amount is missing") {
+			t.Errorf("error %q", text)
+		}
+	}
+}
+
+func TestHaltedReadIsRetriedNeverSkipped(t *testing.T) {
+	esdm.Pause = func(time.Duration) {}
+	a := cwApp(t, true)
+	ctx := context.Background()
+	cwFacts(t, a, 8)
+	rows := a.db().Collection(esdm.Subscriptions)
+	record := func() bson.M {
+		var doc bson.M
+		if err := rows.FindOne(ctx, bson.D{{Key: "_id", Value: cwRows1}}).Decode(&doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc
+	}
+	var mu sync.Mutex
+	var seen []string
+	start := func(store *esdm.Store) *esdm.Registry {
+		registry := newRegistry(a.db())
+		handle := func(e esdm.StoredEvent) error {
+			mu.Lock()
+			seen = append(seen, e.ID)
+			mu.Unlock()
+			return nil
+		}
+		go esdm.RunProjection(registry, store, cwRows1, handle, func(esdm.StoredEvent) *string { return new("row") })
+		return registry
+	}
+	refusing := cwRefusingReads(t, a)
+	for _, at := range []struct {
+		position any
+		shown    string
+	}{{nil, "start"}, {int64(5), "5"}} {
+		set := bson.D{{Key: "$set", Value: bson.D{{Key: "position", Value: at.position}, {Key: "state", Value: "running"}}}, {Key: "$unset", Value: bson.D{{Key: "failures", Value: ""}}}}
+		if _, err := rows.UpdateOne(ctx, bson.D{{Key: "_id", Value: cwRows1}}, set); err != nil {
+			t.Fatal(err)
+		}
+		refused := start(refusing)
+		cwEventually(t, "a halt", func() bool { return record()["state"] == "halted" })
+		refused.Stopping().End()
+		halted := record()
+		if halted["event_id"] != at.shown || halted["event_type"] != "read-after" || fmt.Sprint(halted["attempts"]) != "3" {
+			t.Errorf("halted %v", halted)
+		}
+	}
+	healthy := cwReadsAgain(t, a)
+	halted := record()
+	code, said := cwOps(t, "skip", cwRows1, "5")
+	if parsed, _ := esdm.ParseJSON([]byte(said)); code != 1 || parsed.(*esdm.Object).At("error") != "WRONG_EVENT" {
+		t.Errorf("skip: %d %s", code, said)
+	}
+	if esdm.Text(record()) != esdm.Text(halted) {
+		t.Errorf("the skip changed %v to %v", halted, record())
+	}
+	running := start(healthy)
+	defer running.Stopping().End()
+	time.Sleep(300 * time.Millisecond)
+	mu.Lock()
+	if len(seen) != 0 {
+		t.Errorf("handled while halted: %v", seen)
+	}
+	mu.Unlock()
+	if code, said := cwOps(t, "retry", cwRows1); code != 0 {
+		t.Fatalf("retry: %d %s", code, said)
+	}
+	cwEventually(t, "the cursor", func() bool {
+		at, err := esdm.LoadCursor(ctx, a.db(), cwRows1)
+		return err == nil && at != nil && *at == 8
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if record()["state"] != "running" || strings.Join(seen, ",") != "6,7,8" {
+		t.Errorf("state %v, handled %v", record()["state"], seen)
+	}
+}

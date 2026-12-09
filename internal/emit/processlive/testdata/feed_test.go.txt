@@ -1,0 +1,459 @@
+package process_test
+
+// Due timers and the feed of their manager: what is stored already comes first.
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+
+	"library/circulation"
+	"library/esdm"
+	"library/process"
+)
+
+const (
+	PAST = "2020-01-01T00:00:00.000Z"
+	FAR  = "2099-01-01T00:00:00.000Z"
+)
+
+func loan(id string) map[string]any {
+	return map[string]any{"id": id, "copyId": "copy-" + id, "readerId": "r1", "email": "a@b.example", "title": "T", "remindAt": PAST, "dueAt": FAR,
+		"status": "on-loan"}
+}
+
+func putEvent(t *testing.T, log *esdm.Store, name, id string, data any) {
+	if err := log.Append(context.Background(), "/loan/"+id, []esdm.Written{{Type: "library.loan." + name, Payload: data}}, nil, "corr", nil); err != nil {
+		t.Errorf("stored: %v", err)
+	}
+}
+
+func giveBack(t *testing.T, log *esdm.Store, id string) {
+	putEvent(t, log, "loan-returned", id, map[string]any{"id": id, "copyId": "copy-" + id, "returnedOn": "2026-01-01", "status": "returned"})
+}
+
+// sent are the commands that were sent, each with one field of its data.
+func sent(acts *Acts, name string) [][2]string {
+	var out [][2]string
+	for _, command := range acts.SentCommands() {
+		value, _ := command.Data.(map[string]any)[name].(string)
+		out = append(out, [2]string{command.Command, value})
+	}
+	return out
+}
+
+// late is the feed of loan-watch, which takes 2.5 s with a return before the return has its place in the lane of its
+// loan.
+type late struct{ esdm.Subscription }
+
+func (l late) Key(event esdm.StoredEvent) (*string, error) {
+	if strings.HasSuffix(event.Type, "loan-returned") {
+		time.Sleep(2500 * time.Millisecond)
+	}
+	return l.Subscription.Key(event)
+}
+
+// running runs the manager as the worker does until the returned stop, which waits for its end.
+func running(t *testing.T, s *Stage, run func()) (stop func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		run()
+	}()
+	stopped := false
+	stop = func() {
+		if stopped {
+			return
+		}
+		stopped = true
+		s.Registry.Stopping().End()
+		select {
+		case <-done:
+		case <-time.After(30 * time.Second):
+			t.Fatal("the manager does not stop")
+		}
+	}
+	t.Cleanup(stop)
+	return stop
+}
+
+// blueprint-test: R11-1.stored-event-comes-before-a-due-timer
+func TestStoredEventComesBeforeADueTimer(t *testing.T) {
+	s := NewStage(t).OnFreshLog()
+	s.Acts.Head.Is(nil)
+	putEvent(t, s.Events, "loan-opened", "l1", loan("l1"))
+	putEvent(t, s.Events, "loan-opened", "l2", loan("l2"))
+	giveBack(t, s.Events, "l1")
+	engine := s.Engine
+	stop := running(t, s, func() {
+		fed := make(chan struct{})
+		go func() {
+			defer close(fed)
+			feed, lanes := engine.Subscription()
+			esdm.RunSubscription(s.Registry, PM, lanes, late{feed})
+		}()
+		engine.Clock(fed)
+	})
+	eventually(t, "both commands", func() bool { return len(sent(s.Acts, "id")) >= 2 })
+	time.Sleep(time.Second)
+	stop()
+	commands := sent(s.Acts, "id")
+	slices.SortFunc(commands, func(a, b [2]string) int { return strings.Compare(a[0]+a[1], b[0]+b[1]) })
+	want(t, "commands", commands, [][2]string{{"remind-borrower", "l2"}, {"shelve-copy", "copy-l1"}})
+}
+
+// blueprint-test: R11-1.replay-fires-nothing-early
+func TestReplayFiresNothingEarly(t *testing.T) {
+	s := NewStage(t).OnFreshLog()
+	s.Acts.Head.Is(nil)
+	var ids []string
+	for n := range 300 {
+		ids = append(ids, fmt.Sprintf("l%d", n))
+	}
+	for _, step := range []func(id string){
+		func(id string) { putEvent(t, s.Events, "loan-opened", id, loan(id)) },
+		func(id string) { giveBack(t, s.Events, id) },
+	} {
+		for chunk := range slices.Chunk(ids, 50) {
+			done := make(chan struct{}, len(chunk))
+			for _, id := range chunk {
+				go func() {
+					defer func() { done <- struct{}{} }()
+					step(id)
+				}()
+			}
+			for range chunk {
+				<-done
+			}
+		}
+	}
+	// Long enough for a few ticks before the last loan is back.
+	s.Acts.Slow("library.loan.loan-returned", 100*time.Millisecond)
+	stop := running(t, s, func() { process.Run(s.Registry, s.Events, s.Acts) })
+	shelved := func() int {
+		copies := map[string]bool{}
+		for _, command := range sent(s.Acts, "id") {
+			if command[0] == "shelve-copy" {
+				copies[command[1]] = true
+			}
+		}
+		return len(copies)
+	}
+	eventually(t, "300 copies", func() bool { return shelved() == 300 })
+	time.Sleep(time.Second)
+	stop()
+	commands := sent(s.Acts, "id")
+	others := 0
+	for _, command := range commands {
+		if command[0] != "shelve-copy" {
+			others++
+		}
+	}
+	want(t, "others, all", []any{others, len(commands)}, []any{0, 300})
+}
+
+// blueprint-test: R11-1.repaired-instance-applies-its-inbox-first
+func TestRepairedInstanceAppliesItsInboxFirst(t *testing.T) {
+	s := NewStage(t)
+	s.Put(base(field("state", bson.D{field("id", "l1"), field("copyId", "c1")}), field("timers", bson.D{field("remind", due())}), field("nextDue", PAST),
+		field("parked", true)))
+	park(t, s, returned(2))
+	for range 4 {
+		s.Tick()
+	}
+	record := s.Read()
+	var commands []string
+	for _, command := range sent(s.Acts, "id") {
+		commands = append(commands, command[0])
+	}
+	want(t, "commands", commands, []string{"shelve-copy"})
+	want(t, "retired, timers", []any{record["retired"], record["timers"]}, []any{true, map[string]any{}})
+}
+
+// blueprint-test: R11-3.random-arming-id-stays-valid
+func TestRandomArmingIDStaysValid(t *testing.T) {
+	s := NewStage(t)
+	timer := bson.D{field("armingId", "6f9619ff-8b86-4d01-b42d-00cf4fc964ff"), field("due", PAST)}
+	s.Put(base(field("timers", bson.D{field("remind", timer)}), field("nextDue", PAST)))
+	for range 3 {
+		s.Tick()
+	}
+	want(t, "sent, timers", []any{len(sent(s.Acts, "id")), s.Read()["timers"]}, []any{1, map[string]any{}})
+}
+
+// blueprint-test: R11-3.older-read-store-repeats-no-firing
+func TestOlderReadStoreRepeatsNoFiring(t *testing.T) {
+	s := NewStage(t).OnFreshLog()
+	s.Acts.Really = s.Events
+	ctx := context.Background()
+	answer, refused := circulation.AcceptOpenLoan(ctx, s.Events,
+		esdm.NewObject("copyId", "c1", "readerId", "r1", "email", "a@b.example", "title", "T", "remindAt", PAST, "dueAt", FAR), "c", nil)
+	if refused != nil {
+		t.Fatalf("open-loan: %v", refused)
+	}
+	id := plain(answer).(map[string]any)["id"].(string)
+	recent, err := s.Events.Recent(ctx, 1)
+	if err != nil || len(recent) != 1 {
+		t.Fatalf("an event: %v", err)
+	}
+	stored := recent[0]
+	position, err := esdm.Position(stored.ID)
+	must(t, err)
+	event := process.FeedEvent{ID: stored.ID, Position: position, Type: stored.Type, Time: FAR, Data: stored.PayloadObject()}
+	reminded := func() int {
+		events, err := s.Events.Recent(ctx, 100_000)
+		if err != nil {
+			t.Fatalf("the events: %v", err)
+		}
+		n := 0
+		for _, e := range events {
+			if strings.HasSuffix(e.Type, "borrower-reminded") {
+				n++
+			}
+		}
+		return n
+	}
+	must(t, s.Feed(event))
+	s.Quiet()
+	want(t, "reminded", reminded(), 1)
+	if _, err := s.Rows().DeleteOne(ctx, bson.D{{Key: "_id", Value: id}}); err != nil {
+		t.Fatalf("an older read store: %v", err)
+	}
+	if _, refused := circulation.AcceptRenewLoan(ctx, s.Events, esdm.NewObject("id", id, "remindAt", FAR, "dueAt", FAR), "c", nil); refused != nil {
+		t.Fatalf("renew-loan: %v", refused)
+	}
+	must(t, s.Feed(event))
+	s.Quiet()
+	want(t, "sends, reminded", []any{len(s.Acts.IDs()), reminded()}, []any{2, 1})
+}
+
+// blueprint-test: R11-9.event-without-the-correlation-field-is-passed-over
+func TestEventWithoutTheCorrelationFieldIsPassedOver(t *testing.T) {
+	log := Recorded()
+	s := NewStage(t).OnFreshLog()
+	s.Acts.Head.Is(nil)
+	ctx := context.Background()
+	for _, id := range []any{"absent", nil, ""} {
+		data := map[string]any{"remindAt": FAR, "dueAt": FAR}
+		if id != "absent" {
+			data["id"] = id
+		}
+		putEvent(t, s.Events, "loan-renewed", "x", data)
+	}
+	putEvent(t, s.Events, "loan-opened", "l1", loan("l1"))
+	nameless := bson.D{field("_id", ""), field("state", bson.D{field("id", "")}), field("position", int64(-1)), field("retired", false),
+		field("timers", bson.D{}), field("nextDue", nil), field("outbox", bson.A{}), field("halted", nil)}
+	if _, err := s.Rows().InsertOne(ctx, nameless); err != nil {
+		t.Fatal(err)
+	}
+	stop := running(t, s, func() { process.Run(s.Registry, s.Events, s.Acts) })
+	head, err := s.Events.Head(ctx)
+	must(t, err)
+	eventually(t, "the cursor", func() bool {
+		cursor, err := esdm.LoadCursor(ctx, s.DB, PM)
+		return err == nil && cursor != nil && *cursor == *head
+	})
+	stop()
+	rows, err := s.Registry.All(ctx)
+	must(t, err)
+	at := slices.IndexFunc(rows, func(row esdm.SubscriptionRow) bool { return row.ID == PM })
+	if at < 0 {
+		t.Fatal("the feed has no row")
+	}
+	want(t, "state, attempts", []any{rows[at].State, rows[at].Attempts}, []any{"running", 0})
+	told, retrying := 0, 0
+	for _, line := range log.Lines() {
+		if strings.Contains(line, "level=WARN") && strings.Contains(line, "correlation") {
+			told++
+		}
+		if strings.Contains(line, "retrying") {
+			retrying++
+		}
+	}
+	if told != 3 || retrying != 0 {
+		t.Fatalf("%d told, %d retrying: %v", told, retrying, log.Lines())
+	}
+	if s.Record("l1") == nil {
+		t.Fatal("l1 has no instance")
+	}
+	want(t, "nameless", s.Record(""), plain(nameless))
+}
+
+// blueprint-test: R11-13.skipped-start-is-no-start
+func TestSkippedStartIsNoStart(t *testing.T) {
+	RecordPauses()
+	s := NewStage(t)
+	s.Acts.Steps.Set(nil, Boom())
+	must(t, s.Feed(opened(1)))
+	want(t, "halts", len(s.Halts()), 1)
+	_, err := esdm.SkipInstance(context.Background(), s.DB, NAME, "l1", "1")
+	must(t, err)
+	s.Acts.Steps.Set(nil, Works)
+	s.Quiet()
+	late := renewed(2)
+	late.Data = esdm.Clone(late.Data).(*esdm.Object)
+	late.Data.Set("remindAt", PAST)
+	must(t, s.Feed(late))
+	s.Quiet()
+	record := s.Read()
+	want(t, "timers, outbox, sent", []any{record["timers"], record["outbox"], len(s.Acts.IDs())}, []any{map[string]any{}, []any{}, 0})
+	must(t, s.Feed(opened(3)))
+	record = s.Read()
+	if _, armed := record["timers"].(map[string]any)["remind"].(map[string]any); !armed || record["position"] != 3.0 {
+		t.Fatal(text(record))
+	}
+}
+
+// blueprint-test: R11-13.null-position-is-an-older-record
+func TestNullPositionIsAnOlderRecord(t *testing.T) {
+	s := NewStage(t)
+	third := bson.D{field("_id", "l3"), field("state", bson.D{field("id", "l3")}), field("position", int64(-1))}
+	for _, record := range []bson.D{{field("_id", "l1"), field("state", bson.D{field("id", "l1")})},
+		{field("_id", "l2"), field("state", bson.D{field("id", "l2")}), field("position", nil)}, third} {
+		s.Put(record)
+	}
+	for _, id := range []string{"l1", "l2", "l3"} {
+		must(t, s.Feed(of(id, renewed(5))))
+	}
+	for _, id := range []string{"l1", "l2"} {
+		record := s.Record(id)
+		if _, armed := record["timers"].(map[string]any)["remind"].(map[string]any); !armed || record["position"] != 5.0 {
+			t.Fatal(text(record))
+		}
+	}
+	want(t, "third", s.Record("l3"), plain(third))
+}
+
+// blueprint-test: R11-13.timer-keeps-a-missing-position
+func TestTimerKeepsAMissingPosition(t *testing.T) {
+	s := NewStage(t)
+	for _, older := range []struct {
+		id       string
+		position bool
+	}{{"l1", false}, {"l2", true}} {
+		record := bson.D{field("_id", older.id), field("state", bson.D{field("id", older.id)}), field("timers", bson.D{field("remind", due())}),
+			field("nextDue", PAST)}
+		if older.position {
+			record = append(record, field("position", nil))
+		}
+		s.Put(record)
+		for range 4 {
+			s.Tick()
+		}
+		fired := s.Record(older.id)
+		_, remind := fired["timers"].(map[string]any)["remind"]
+		position, hasPosition := fired["position"]
+		if remind || hasPosition != older.position || position != nil {
+			t.Fatal(text(fired))
+		}
+		must(t, s.Feed(of(older.id, renewed(5))))
+		renewed := s.Record(older.id)
+		remindAt, _ := renewed["timers"].(map[string]any)["remind"].(map[string]any)["due"].(string)
+		if !strings.HasPrefix(remindAt, "2099") || renewed["position"] != 5.0 {
+			t.Fatal(text(renewed))
+		}
+	}
+	reminders := 0
+	for _, command := range sent(s.Acts, "id") {
+		if command[0] == "remind-borrower" {
+			reminders++
+		}
+	}
+	want(t, "reminders", reminders, 2)
+}
+
+// atTheLog is a stage with one due timer, whose feed has reached this position.
+func atTheLog(t *testing.T, reached int64) *Stage {
+	s := NewStage(t)
+	s.Put(base(field("timers", bson.D{field("remind", due())}), field("nextDue", PAST)))
+	s.Registry.SetReached(PM, ptr(reached))
+	return s
+}
+
+func ticks(s *Stage, count int) int {
+	for range count {
+		s.Tick()
+	}
+	return len(s.Acts.IDs())
+}
+
+func commandsOf(acts *Acts) []string {
+	var out []string
+	for _, command := range acts.SentCommands() {
+		out = append(out, command.Command)
+	}
+	return out
+}
+
+// blueprint-test: R11-1.timer-fires-under-steady-traffic
+func TestTimerFiresUnderSteadyTraffic(t *testing.T) {
+	s := atTheLog(t, 0)
+	var newest atomic.Int64
+	newest.Store(90)
+	s.Acts.Head.Is(func() (*int64, error) { return ptr(newest.Load()), nil })
+	var sends []int
+	for range 6 {
+		now := newest.Add(10)
+		s.Registry.SetReached(PM, ptr(now-15))
+		sends = append(sends, ticks(s, 1))
+	}
+	want(t, "sends, asked", []any{sends[:2], sends[5], s.Acts.Head.Asked()}, []any{[]int{0, 0}, 1, 1})
+	want(t, "timers", s.Read()["timers"], map[string]any{})
+}
+
+// blueprint-test: R11-1.halted-feed-fires-no-timer
+func TestHaltedFeedFiresNoTimer(t *testing.T) {
+	s := atTheLog(t, 8)
+	s.Put(base(field("_id", "l2"), field("outbox", bson.A{charge()})))
+	s.Acts.Head.Is(func() (*int64, error) { return ptr(int64(9)), nil })
+	ticks(s, 4)
+	want(t, "commands", commandsOf(s.Acts), []string{"charge-fine"})
+	s.Registry.SetReached(PM, ptr(int64(9)))
+	ticks(s, 2)
+	want(t, "commands", commandsOf(s.Acts), []string{"charge-fine", "remind-borrower"})
+	s.Put(base(field("timers", bson.D{field("remind", due())}), field("nextDue", PAST)))
+	s.Acts.Head.Is(func() (*int64, error) { return nil, esdm.TransientFailure("away") })
+	ticks(s, 1)
+	want(t, "commands", len(commandsOf(s.Acts)), 2)
+}
+
+// blueprint-test: R11-1.restored-event-store-fires-no-timer
+func TestRestoredEventStoreFiresNoTimer(t *testing.T) {
+	RecordPauses()
+	s := atTheLog(t, 7)
+	registry := s.Registry
+	// A halt is stored in the document of the feed, which the worker makes before it reads.
+	must(t, esdm.Ensure(context.Background(), s.Store.DB, nil, PM, "process."+NAME, esdm.Beginning))
+	for _, newest := range []*int64{ptr(int64(1)), nil} {
+		s.Acts.Head.Is(func() (*int64, error) { return newest, nil })
+		want(t, fmt.Sprintf("sends at %v", newest), ticks(s, 4), 0)
+	}
+	s.Acts.Head.Is(func() (*int64, error) { return ptr(int64(7)), nil })
+	slot := esdm.EventSlot("8", "t")
+	registry.Retrying(PM, slot, "away", 0)
+	want(t, "sends while retrying", ticks(s, 4), 0)
+	registry.Halt(PM, slot, "x", 3)
+	want(t, "sends while halted", ticks(s, 4), 0)
+	_, err := registry.Retry(context.Background(), PM)
+	must(t, err)
+	registry.Register(PM)
+	registry.SetReached(PM, ptr(int64(7)))
+	want(t, "sends", ticks(s, 4), 1)
+}
+
+// blueprint-test: R11-1.event-between-the-two-reads-is-no-restore
+func TestEventBetweenTheTwoReadsIsNoRestore(t *testing.T) {
+	s := atTheLog(t, 7)
+	s.Acts.Head.Is(func() (*int64, error) {
+		s.Registry.SetReached(PM, ptr(int64(8)))
+		return ptr(int64(7)), nil
+	})
+	want(t, "sends", ticks(s, 2), 1)
+}

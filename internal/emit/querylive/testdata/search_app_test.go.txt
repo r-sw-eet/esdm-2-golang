@@ -1,0 +1,532 @@
+package listing_test
+
+// The live tests of the search runtime inside the generated app of examples/search, copied there by querylive.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"sort"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+
+	"search/esdm"
+	"search/listing"
+)
+
+func liveDB(t *testing.T) *mongo.Database {
+	t.Helper()
+	uri := os.Getenv("ESDM_IT_MONGO_URL")
+	if uri == "" {
+		t.Skip("ESDM_IT_MONGO_URL is not set")
+	}
+	client, err := mongo.Connect(options.Client().ApplyURI(uri))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := client.Database(fmt.Sprintf("search_live_%d", time.Now().UnixNano()))
+	esdm.Restarted()
+	if err := esdm.EnsureIndexes(context.Background(), db, listing.Companies); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = db.Drop(context.Background())
+		_ = client.Disconnect(context.Background())
+		esdm.AfterScoring(nil)
+		esdm.FailWords(nil)
+	})
+	return db
+}
+
+func companyData(id, name string, over map[string]any) string {
+	row := map[string]any{"id": id, "slug": id, "name": name, "city": "Olda", "district": "ML", "branchCodes": []any{"25"},
+		"branchTitles": []any{"Lager"}, "description": "Lohnfertigung", "lat": 51, "lng": 7, "listedOn": "2026-01-01"}
+	for k, v := range over {
+		if v == nil {
+			delete(row, k)
+			continue
+		}
+		row[k] = v
+	}
+	return esdm.Text(row)
+}
+
+func project(t *testing.T, db *mongo.Database, n int64, ty, data string) error {
+	t.Helper()
+	event := esdm.StoredEvent{ID: fmt.Sprint(n), Type: "directory.company." + ty, Data: []byte(`{"payload":` + data + `}`)}
+	return listing.ProjectCompanies(context.Background(), db, event)
+}
+
+func list(t *testing.T, db *mongo.Database, n int64, id, name string, over map[string]any) {
+	t.Helper()
+	if err := project(t, db, n, "listed", companyData(id, name, over)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func rename(t *testing.T, db *mongo.Database, n int64, id, name string) error {
+	t.Helper()
+	return project(t, db, n, "renamed", esdm.Text(map[string]any{"id": id, "name": name}))
+}
+
+func find(t *testing.T, db *mongo.Database, raw string) *esdm.Object {
+	t.Helper()
+	answer, refused := listing.QueryFindCompanies(context.Background(), db, raw)
+	if refused != nil {
+		t.Fatalf("%s: %d %s %s", raw, refused.Status, refused.Message, esdm.Text(refused.Details))
+	}
+	return answer
+}
+
+func ids(answer *esdm.Object) []string {
+	var out []string
+	for _, item := range answer.At("items").([]any) {
+		out = append(out, item.(*esdm.Object).At("id").(string))
+	}
+	return out
+}
+
+func found(t *testing.T, db *mongo.Database, q string) []string {
+	return ids(find(t, db, "q="+q))
+}
+
+func all(t *testing.T, c *mongo.Collection) []bson.D {
+	t.Helper()
+	cursor, err := c.Find(context.Background(), bson.D{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var docs []bson.D
+	if err := cursor.All(context.Background(), &docs); err != nil {
+		t.Fatal(err)
+	}
+	return docs
+}
+
+func vocabulary(t *testing.T, db *mongo.Database) []string {
+	var out []string
+	for _, doc := range all(t, esdm.VocabularyOf(db, listing.Companies)) {
+		if word, ok := esdm.Field(doc, "_id").(string); ok {
+			out = append(out, word)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func held(t *testing.T, db *mongo.Database) []string {
+	words := map[string]bool{}
+	for _, doc := range all(t, listing.Companies.Rows(db)) {
+		row := esdm.FromBSON(doc).(*esdm.Object)
+		for _, part := range []string{"_words", "_second"} {
+			lists := row.At(part).(*esdm.Object)
+			for _, field := range lists.Keys() {
+				for _, word := range lists.At(field).([]any) {
+					words[word.(string)] = true
+				}
+			}
+		}
+	}
+	out := make([]string, 0, len(words))
+	for word := range words {
+		out = append(out, word)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func equalWords(t *testing.T, db *mongo.Database) {
+	t.Helper()
+	words, known := held(t, db), vocabulary(t, db)
+	if len(words) == 0 || !slices.Equal(words, known) {
+		t.Fatalf("the vocabulary %v is not the words of the rows %v", known, words)
+	}
+}
+
+func same(t *testing.T, what string, got, want any) {
+	t.Helper()
+	if esdm.Text(got) != esdm.Text(want) {
+		t.Fatalf("%s: got %s, want %s", what, esdm.Text(got), esdm.Text(want))
+	}
+}
+
+func TestVocabularyEqualsTheWordsOfTheRows(t *testing.T) {
+	db := liveDB(t)
+	for i, row := range [][2]string{{"a", "Hammerwerk"}, {"b", "Zahnrad"}, {"c", "Ziegelei"}} {
+		list(t, db, int64(i+1), row[0], row[1], nil)
+	}
+	equalWords(t, db)
+	list(t, db, 4, "a", "Hammerwerk", nil)
+	equalWords(t, db)
+	same(t, "hammerwerk", found(t, db, "hammerwerk"), []string{"a"})
+	for i, step := range [][2]string{{"Kupferschmied", "zahnrad"}, {"Brauhaus", "kupferschmied"}} {
+		if err := rename(t, db, int64(5+i), "b", step[0]); err != nil {
+			t.Fatal(err)
+		}
+		equalWords(t, db)
+		same(t, step[0], found(t, db, strings.ToLower(step[0])), []string{"b"})
+		same(t, step[1], found(t, db, step[1]), []string(nil))
+	}
+	words := esdm.VocabularyOf(db, listing.Companies)
+	if _, err := words.InsertOne(context.Background(), bson.D{{Key: "_id", Value: "geisterwort"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := words.DeleteOne(context.Background(), bson.D{{Key: "_id", Value: "hammerwerk"}}); err != nil {
+		t.Fatal(err)
+	}
+	esdm.Restarted()
+	if err := rename(t, db, 7, "c", "Glasbläser"); err != nil {
+		t.Fatal(err)
+	}
+	equalWords(t, db)
+	for q, want := range map[string][]string{"glasblaeser": {"c"}, "glasblaser": {"c"}, "ziegelei": nil, "hammerwerk": {"a"}} {
+		same(t, q, found(t, db, q), want)
+	}
+}
+
+func TestVocabularyIsReadOncePerVersion(t *testing.T) {
+	db := liveDB(t)
+	for i, row := range [][2]string{{"a", "Hammerwerk"}, {"b", "Zahnrad"}, {"c", "Ziegelei"}} {
+		list(t, db, int64(i+1), row[0], row[1], nil)
+	}
+	reads := func(searches int) int64 {
+		before := esdm.VocabularyReads()
+		for range searches {
+			found(t, db, "hammerwerk")
+		}
+		return esdm.VocabularyReads() - before
+	}
+	got := []int64{reads(5)}
+	if err := rename(t, db, 4, "a", "Hammerwerk Zahnrad"); err != nil {
+		t.Fatal(err)
+	}
+	got = append(got, reads(2))
+	if err := rename(t, db, 5, "a", "Hammerwerk Zahnrad Neuwort"); err != nil {
+		t.Fatal(err)
+	}
+	got = append(got, reads(2))
+	same(t, "reads of the vocabulary", got, []int64{1, 0, 1})
+}
+
+func TestRefusedRowWriteChangesNoWords(t *testing.T) {
+	db := liveDB(t)
+	list(t, db, 5, "a", "Neuwort", nil)
+	before := all(t, listing.Companies.Rows(db))
+	if err := rename(t, db, 3, "a", "Altwort"); err != nil {
+		t.Fatal(err)
+	}
+	same(t, "the row", all(t, listing.Companies.Rows(db)), before)
+	if slices.Contains(vocabulary(t, db), "altwort") {
+		t.Fatal("altwort is in the vocabulary")
+	}
+	equalWords(t, db)
+}
+
+func TestFailedVocabularyWriteIsRepeated(t *testing.T) {
+	db := liveDB(t)
+	list(t, db, 1, "a", "Alpha Beta", nil)
+	var failed atomic.Bool
+	esdm.FailWords(func() error {
+		if failed.CompareAndSwap(false, true) {
+			return errors.New("the write of the words is lost")
+		}
+		return nil
+	})
+	if err := rename(t, db, 2, "a", "Gamma"); err == nil {
+		t.Fatal("the first attempt did not fail")
+	}
+	if err := rename(t, db, 2, "a", "Gamma"); err != nil {
+		t.Fatal(err)
+	}
+	words := vocabulary(t, db)
+	if !slices.Contains(words, "gamma") || slices.Contains(words, "alpha") || slices.Contains(words, "beta") {
+		t.Fatalf("vocabulary %v", words)
+	}
+	equalWords(t, db)
+}
+
+func TestDistanceWithoutNearReadsNothing(t *testing.T) {
+	db := liveDB(t)
+	before := esdm.StoreCalls()
+	_, refused := listing.QueryFindCompanies(context.Background(), db, "sort=distance")
+	if refused == nil || refused.Status != 400 {
+		t.Fatalf("refused %v", refused)
+	}
+	same(t, "details", refused.Details, esdm.NewObject("errorCode", "INVALID_PARAMETER", "query", "find-companies", "parameter", "near"))
+	same(t, "store calls", esdm.StoreCalls()-before, int64(0))
+}
+
+// expected is the order of rows by distance from a point, then by id.
+func expected(rows map[string][2]float64, near [2]float64) []string {
+	var out []string
+	for id := range rows {
+		out = append(out, id)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a, b := rows[out[i]], rows[out[j]]
+		da, db := esdm.DistanceM(near[0], near[1], a[0], a[1]), esdm.DistanceM(near[0], near[1], b[0], b[1])
+		if da != db {
+			return da < db
+		}
+		return out[i] < out[j]
+	})
+	return out
+}
+
+func TestNearestPageIsRightOnTies(t *testing.T) {
+	db := liveDB(t)
+	rows := map[string][2]float64{}
+	for i := range 30 {
+		lat := 0.001 * float64(i)
+		if i >= 10 && i < 20 {
+			// Ten rows at the same whole meters around the end of page 1, a tenth of a meter apart.
+			lat = 0.0125 + 0.000001*float64(19-i)
+		}
+		id := fmt.Sprintf("t%02d", (i*7)%30)
+		rows[id] = [2]float64{lat, 7}
+		list(t, db, int64(i+1), id, "Werk", map[string]any{"lat": lat, "lng": 7})
+	}
+	var got []string
+	for page := 1; page <= 2; page++ {
+		got = append(got, ids(find(t, db, fmt.Sprintf("sort=distance&near=0,7&pageSize=15&page=%d", page)))...)
+	}
+	same(t, "pages 1 and 2", got, expected(rows, [2]float64{0, 7}))
+}
+
+func TestRowWithoutAPointComesLast(t *testing.T) {
+	db := liveDB(t)
+	list(t, db, 1, "c1", "Stahl Eins", map[string]any{"lat": 0.6, "lng": 7})
+	list(t, db, 2, "c2", "Stahl Zwei", map[string]any{"lat": nil, "lng": nil})
+	list(t, db, 3, "c3", "Stahl Drei", map[string]any{"lat": 0.51, "lng": 7})
+	list(t, db, 4, "c4", "Stahl Vier", map[string]any{"lng": 7})
+	list(t, db, 5, "c5", "Stahl Fuenf", map[string]any{"lat": 0.5})
+	if _, err := listing.Companies.Rows(db).UpdateOne(context.Background(), bson.D{{Key: "_id", Value: "c4"}}, bson.D{{Key: "$set", Value: bson.D{{Key: "lat", Value: nil}}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := listing.Companies.Rows(db).UpdateOne(context.Background(), bson.D{{Key: "_id", Value: "c5"}}, bson.D{{Key: "$unset", Value: bson.D{{Key: "lng", Value: ""}}}}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"c3", "c1", "c2", "c4", "c5"}
+	for _, words := range []string{"", "q=stahl&"} {
+		answer := find(t, db, words+"near=0.5,7&sort=distance&pageSize=50")
+		same(t, "ids "+words, ids(answer), want)
+		same(t, "total", answer.At("total"), 5)
+		for i, hit := range answer.At("hits").([]any) {
+			if hit.(*esdm.Object).Has("distance") != (i < 2) {
+				t.Fatalf("hit %d: %s", i, esdm.Text(hit))
+			}
+		}
+		var pages []string
+		for page := 1; page <= 3; page++ {
+			part := find(t, db, fmt.Sprintf("%snear=0.5,7&sort=distance&pageSize=2&page=%d", words, page))
+			same(t, "total of a page", part.At("total"), 5)
+			pages = append(pages, ids(part)...)
+		}
+		same(t, "pages "+words, pages, want)
+	}
+	same(t, "total by name", find(t, db, "near=0.5,7&sort=name").At("total"), 5)
+}
+
+// threeInMK are three companies in ML that match `werkzeugbau`; the hook runs between the scoring and the read of the
+// page.
+func threeInMK(t *testing.T, raw string, hook func(db *mongo.Database)) (*mongo.Database, *esdm.Object) {
+	db := liveDB(t)
+	for i, id := range []string{"a", "b", "c"} {
+		list(t, db, int64(i+1), id, "Werkzeugbau "+strings.ToUpper(id), map[string]any{"description": "Werkzeugbau und Formenbau"})
+	}
+	esdm.AfterScoring(func() { hook(db) })
+	return db, find(t, db, raw)
+}
+
+func noHiddenField(t *testing.T, answer *esdm.Object) {
+	for _, item := range answer.At("items").([]any) {
+		for _, key := range item.(*esdm.Object).Keys() {
+			if strings.HasPrefix(key, "_") {
+				t.Fatalf("hidden field %s in %s", key, esdm.Text(item))
+			}
+		}
+	}
+}
+
+func TestRowThatStopsMatchingLeavesThePage(t *testing.T) {
+	_, answer := threeInMK(t, "q=werkzeugbau&districts=ML", func(db *mongo.Database) {
+		esdm.AfterScoring(nil)
+		event := esdm.StoredEvent{ID: "9", Type: "directory.company.renamed", Data: []byte(`{"payload":{"id":"b","name":"Baeckerei"}}`)}
+		if err := listing.ProjectCompanies(context.Background(), db, event); err != nil {
+			t.Error(err)
+		}
+		if _, err := listing.Companies.Rows(db).UpdateOne(context.Background(), bson.D{{Key: "_id", Value: "b"}}, bson.D{{Key: "$set", Value: bson.D{{Key: "description", Value: "Brot"}, {Key: "_words.description", Value: bson.A{"brot"}}}}}); err != nil {
+			t.Error(err)
+		}
+	})
+	same(t, "ids", ids(answer), []string{"a", "c"})
+	same(t, "hits", len(answer.At("hits").([]any)), 2)
+	same(t, "total", answer.At("total"), 3)
+	same(t, "facets", answer.At("facets").(*esdm.Object).At("district"), []any{esdm.NewObject("value", "ML", "count", 3)})
+	noHiddenField(t, answer)
+}
+
+func TestRowThatLeftTheFilterLeavesThePage(t *testing.T) {
+	for _, raw := range []string{"q=werkzeugbau&districts=ML", "sort=distance&near=51,7&districts=ML"} {
+		_, answer := threeInMK(t, raw, func(db *mongo.Database) {
+			if _, err := listing.Companies.Rows(db).UpdateOne(context.Background(), bson.D{{Key: "_id", Value: "b"}}, bson.D{{Key: "$set", Value: bson.D{{Key: "district", Value: "SP"}}}}); err != nil {
+				t.Error(err)
+			}
+		})
+		same(t, raw+" ids", ids(answer), []string{"a", "c"})
+		same(t, raw+" total", answer.At("total"), 3)
+		same(t, raw+" facets", answer.At("facets").(*esdm.Object).At("district"), []any{esdm.NewObject("value", "ML", "count", 3)})
+	}
+}
+
+func TestRemovedRowLeavesThePage(t *testing.T) {
+	_, answer := threeInMK(t, "q=werkzeugbau", func(db *mongo.Database) {
+		rows := listing.Companies.Rows(db)
+		if _, err := rows.DeleteOne(context.Background(), bson.D{{Key: "_id", Value: "b"}}); err != nil {
+			t.Error(err)
+		}
+		if _, err := rows.UpdateOne(context.Background(), bson.D{{Key: "_id", Value: "c"}}, bson.D{{Key: "$set", Value: bson.D{{Key: "description", Value: "Werkzeugbau seit 1900"}}}}); err != nil {
+			t.Error(err)
+		}
+	})
+	same(t, "ids", ids(answer), []string{"a", "c"})
+	same(t, "hits", len(answer.At("hits").([]any)), 2)
+	same(t, "total", answer.At("total"), 3)
+	same(t, "new description", answer.At("items").([]any)[1].(*esdm.Object).At("description"), "Werkzeugbau seit 1900")
+}
+
+func TestDeepNearPageAnswers(t *testing.T) {
+	db := liveDB(t)
+	const rows = 210_000
+	var docs []any
+	for n := range rows {
+		id := strings.Repeat("r", 41) + fmt.Sprintf("%06d", n)
+		docs = append(docs, bson.D{{Key: "_id", Value: id}, {Key: "id", Value: id}, {Key: "name", Value: "Werk"}, {Key: "lat", Value: float64(n) * 0.000001}, {Key: "lng", Value: 7.0}})
+		if len(docs) == 10_000 {
+			if _, err := listing.Companies.Rows(db).InsertMany(context.Background(), docs); err != nil {
+				t.Fatal(err)
+			}
+			docs = docs[:0]
+		}
+	}
+	for _, page := range []int{1, 4000} {
+		answer := find(t, db, fmt.Sprintf("near=0,7&sort=distance&pageSize=50&page=%d", page))
+		same(t, "total", answer.At("total"), rows)
+		got := ids(answer)
+		if len(got) != 50 {
+			t.Fatalf("page %d has %d rows", page, len(got))
+		}
+		for i, id := range got {
+			if want := fmt.Sprintf("%06d", (page-1)*50+i); !strings.HasSuffix(id, want) {
+				t.Fatalf("page %d row %d is %s, want the row %s", page, i, id, want)
+			}
+		}
+	}
+}
+
+func TestRowWithoutPositionTakesTheNextEvent(t *testing.T) {
+	db := liveDB(t)
+	if _, err := listing.Companies.Rows(db).InsertOne(context.Background(), bson.D{{Key: "_id", Value: "a"}, {Key: "id", Value: "a"}, {Key: "name", Value: "Alt"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rename(t, db, 7, "a", "Neu"); err != nil {
+		t.Fatal(err)
+	}
+	row := esdm.FromBSON(all(t, listing.Companies.Rows(db))[0]).(*esdm.Object)
+	same(t, "name and position", []any{row.At("name"), row.At("_position")}, []any{"Neu", 7})
+}
+
+// insertingRows is a read model that gets one more row after each call of the store.
+type insertingRows struct {
+	esdm.ListRows
+	db *mongo.Database
+	n  *int
+}
+
+func (r insertingRows) Page(filter, order *esdm.Object, size, before int64) ([]*esdm.Object, int64, error) {
+	items, total, err := r.ListRows.Page(filter, order, size, before)
+	*r.n++
+	event := esdm.StoredEvent{ID: fmt.Sprint(100 + *r.n), Type: "directory.company.listed", Data: []byte(`{"payload":` + companyData(fmt.Sprintf("late%02d", *r.n), "Spaet", nil) + `}`)}
+	if err := listing.ProjectCompanies(context.Background(), r.db, event); err != nil {
+		return nil, 0, err
+	}
+	return items, total, err
+}
+
+func TestPageAndTotalAreOneRead(t *testing.T) {
+	db := liveDB(t)
+	for i := range 5 {
+		list(t, db, int64(i+1), fmt.Sprintf("r%d", i), "Werk", nil)
+	}
+	n := 0
+	rows := insertingRows{esdm.RowsOf(context.Background(), db, listing.Companies), db, &n}
+	params := esdm.NewObject("pageSize", esdm.Number(200))
+	for range 20 {
+		answer, refused := esdm.RunList(rows, listing.Companies.Columns, nil, esdm.Order(), params)
+		if refused != nil {
+			t.Fatal(refused.Message)
+		}
+		same(t, "total and items", answer.At("total"), len(answer.At("items").([]any)))
+	}
+}
+
+func TestVocabularyHoldsUnderParallelRenames(t *testing.T) {
+	db := liveDB(t)
+	for i := range 40 {
+		list(t, db, int64(i+1), fmt.Sprintf("c%02d", i), fmt.Sprintf("Werk%d Anfang", i), nil)
+	}
+	words := []string{"Hammer", "Zange", "Feile", "Bohrer", "Meissel", "Schraube", "Mutter", "Niete", "Sage", "Hobel", "Kelle"}
+	done := make(chan struct{})
+	searchErrors := make(chan error, 1)
+	go func() {
+		for {
+			select {
+			case <-done:
+				close(searchErrors)
+				return
+			default:
+			}
+			if _, refused := listing.QueryFindCompanies(context.Background(), db, "q=hammer"); refused != nil {
+				searchErrors <- errors.New(refused.Message)
+				close(searchErrors)
+				return
+			}
+		}
+	}()
+	errs := make(chan error, 40)
+	for i := range 40 {
+		go func() {
+			for step := range 11 {
+				name := fmt.Sprintf("%s%d %s", words[(i+step)%len(words)], step, words[step])
+				if err := rename(t, db, int64(100+step*40+i), fmt.Sprintf("c%02d", i), name); err != nil {
+					errs <- err
+					return
+				}
+			}
+			errs <- nil
+		}()
+	}
+	for range 40 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(done)
+	if err := <-searchErrors; err != nil {
+		t.Fatalf("a search failed: %v", err)
+	}
+	equalWords(t, db)
+	if n, err := listing.Companies.Rows(db).CountDocuments(context.Background(), bson.D{}); err != nil || n != 40 {
+		t.Fatalf("%d rows, %v", n, err)
+	}
+	same(t, "the last names", found(t, db, "kelle10"), []string{"c00", "c11", "c22", "c33"})
+	same(t, "all renamed", find(t, db, "q=kelle").At("total"), 40)
+}

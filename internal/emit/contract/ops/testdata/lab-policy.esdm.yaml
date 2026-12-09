@@ -1,0 +1,191 @@
+{
+ "apiVersion": "schema.esdm.io/core/v1",
+ "kind": "domain",
+ "name": "lab"
+}
+---
+{
+ "apiVersion": "schema.esdm.io/core/v1",
+ "kind": "bounded-context",
+ "name": "work",
+ "scope": {
+  "domain": "lab"
+ }
+}
+---
+{
+ "apiVersion": "schema.esdm.io/core/v1",
+ "kind": "aggregate",
+ "name": "task",
+ "scope": {
+  "domain": "lab",
+  "boundedContext": "work"
+ },
+ "identifiedBy": {
+  "source": "state",
+  "field": "id"
+ },
+ "state": {
+  "type": "object",
+  "properties": {
+   "id": {
+    "type": "string"
+   }
+  },
+  "required": [
+   "id"
+  ]
+ }
+}
+---
+{
+ "apiVersion": "schema.esdm.io/core/v1",
+ "kind": "event",
+ "name": "task-added",
+ "scope": {
+  "domain": "lab",
+  "boundedContext": "work",
+  "aggregate": "task"
+ },
+ "data": {
+  "type": "object",
+  "properties": {
+   "id": {
+    "type": "string"
+   }
+  },
+  "required": [
+   "id"
+  ]
+ }
+}
+---
+{
+ "apiVersion": "schema.esdm.io/core/v1",
+ "kind": "command",
+ "name": "add-task",
+ "scope": {
+  "domain": "lab",
+  "boundedContext": "work",
+  "aggregate": "task"
+ },
+ "data": {
+  "type": "object",
+  "properties": {
+   "id": {
+    "type": "string"
+   }
+  },
+  "required": [
+   "id"
+  ]
+ },
+ "publishes": [
+  "task-added"
+ ]
+}
+---
+{
+ "apiVersion": "schema.esdm.io/core/v1",
+ "kind": "aggregate",
+ "name": "note",
+ "scope": {
+  "domain": "lab",
+  "boundedContext": "work"
+ },
+ "identifiedBy": {
+  "source": "state",
+  "field": "id"
+ },
+ "state": {
+  "type": "object",
+  "properties": {
+   "id": {
+    "type": "string"
+   }
+  },
+  "required": [
+   "id"
+  ]
+ }
+}
+---
+{
+ "apiVersion": "schema.esdm.io/core/v1",
+ "kind": "event",
+ "name": "note-written",
+ "scope": {
+  "domain": "lab",
+  "boundedContext": "work",
+  "aggregate": "note"
+ },
+ "data": {
+  "type": "object",
+  "properties": {
+   "id": {
+    "type": "string"
+   }
+  },
+  "required": [
+   "id"
+  ]
+ }
+}
+---
+{
+ "apiVersion": "schema.esdm.io/core/v1",
+ "kind": "command",
+ "name": "create-note",
+ "scope": {
+  "domain": "lab",
+  "boundedContext": "work",
+  "aggregate": "note"
+ },
+ "data": {
+  "type": "object",
+  "properties": {
+   "id": {
+    "type": "string"
+   }
+  },
+  "required": [
+   "id"
+  ]
+ },
+ "publishes": [
+  "note-written"
+ ]
+}
+---
+{
+ "apiVersion": "schema.esdm.io/core/v1",
+ "kind": "policy",
+ "name": "note-on-task",
+ "scope": {
+  "domain": "lab"
+ },
+ "deliveryGuarantee": "at-least-once",
+ "idempotency": {
+  "owner": "self",
+  "strategy": "The causation id of the command."
+ },
+ "handles": [
+  {
+   "boundedContext": "work",
+   "aggregate": "task",
+   "event": "task-added"
+  }
+ ],
+ "emits": [
+  {
+   "boundedContext": "work",
+   "aggregate": "note",
+   "command": "create-note"
+  }
+ ],
+ "metadata": {
+  "annotations": {
+   "esdm-extensions.io/mapping": "{ id: id }"
+  }
+ }
+}

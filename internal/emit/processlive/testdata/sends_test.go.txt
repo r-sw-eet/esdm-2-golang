@@ -1,0 +1,518 @@
+package process_test
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+
+	"library/circulation"
+	"library/esdm"
+	"library/process"
+)
+
+const (
+	CHARGE = "loan-watch:l1:1:0"
+	NEXT   = "loan-watch:l1:1:1"
+)
+
+func answers(err *esdm.APIError) Does { return Fails(err) }
+
+// clockOf runs the timer loop of an engine until the returned stop, which waits for its end.
+func clockOf(engine *process.Engine) (stop func(), finished func() bool) {
+	fed, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		engine.Clock(fed)
+	}()
+	var once sync.Once
+	stop = func() {
+		once.Do(func() { close(fed) })
+		<-done
+	}
+	finished = func() bool {
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	}
+	return stop, finished
+}
+
+// blueprint-test: R5-1.sent-command-is-pulled-alone
+func TestSentCommandIsPulledAlone(t *testing.T) {
+	s := NewStage(t)
+	s.Put(base(field("position", int64(10)), field("outbox", bson.A{charge()})))
+	var sends atomic.Int64
+	s.Acts.InSend(func() {
+		if sends.Add(1) != 1 {
+			return
+		}
+		moved := bson.D{{Key: "$set", Value: bson.D{{Key: "position", Value: int64(25)},
+			{Key: "timers.overdue", Value: bson.D{{Key: "armingId", Value: "a9"}, {Key: "due", Value: "2099-02-01T00:00:00.000Z"}}}}},
+			{Key: "$push", Value: bson.D{{Key: "outbox", Value: chargeAs("loan-watch:l1:25:0")}}}}
+		if _, err := s.Rows().UpdateOne(context.Background(), bson.D{{Key: "_id", Value: "l1"}}, moved); err != nil {
+			t.Errorf("another writer: %v", err)
+		}
+	})
+	s.Quiet()
+	record := s.Read()
+	overdue := record["timers"].(map[string]any)["overdue"].(map[string]any)
+	want(t, "position, arming, outbox", []any{record["position"], overdue["armingId"], len(outboxIDs(record))}, []any{25, "a9", 0})
+	want(t, "sent", s.Acts.IDs(), []string{CHARGE, "loan-watch:l1:25:0"})
+}
+
+// blueprint-test: R5-1.sent-command-clears-only-its-count
+func TestSentCommandClearsOnlyItsCount(t *testing.T) {
+	s := NewStage(t)
+	s.Put(base(field("outbox", bson.A{charge(), chargeAs(NEXT)}), field("failures", int64(2)), field("stepFailures", int64(1)),
+		field("failingStep", "event:2")))
+	s.Acts.Sends.Set([]Does{Works}, Away())
+	s.Store.Taken("update")
+	s.Tick()
+	updates := s.Store.Taken("update")
+	if len(updates) != 1 {
+		t.Fatalf("updates: %v", updates)
+	}
+	if update := updates[0].String(); !strings.Contains(update, "$pull") || !strings.Contains(update, "$unset") {
+		t.Fatal(update)
+	}
+	record := s.Read()
+	want(t, "outbox", outboxIDs(record), []string{NEXT})
+	if has(record, "failures") || record["stepFailures"] != 1.0 || record["failingStep"] != "event:2" {
+		t.Fatal(text(record))
+	}
+}
+
+// blueprint-test: R5-3.send-count-survives-a-store-outage
+func TestSendCountSurvivesAStoreOutage(t *testing.T) {
+	RecordPauses()
+	s := NewStage(t)
+	s.Put(base(field("outbox", bson.A{charge()})))
+	s.Acts.Sends.Set(nil, Boom())
+	// Two losses: the driver itself repeats a write once.
+	s.Store.Lose(t, []string{"update"}, 2)
+	s.Quiet()
+	record := s.Read()
+	want(t, "sends, failures, attempts", []any{len(s.Acts.IDs()), record["failures"], record["halted"].(map[string]any)["attempts"]}, []any{3, 3, 3})
+}
+
+// blueprint-test: R6-1.step-keeps-the-send-count
+func TestStepKeepsTheSendCount(t *testing.T) {
+	RecordPauses()
+	s := NewStage(t)
+	s.Put(base(field("outbox", bson.A{charge()})))
+	s.Acts.Sends.Set(nil, Boom())
+	s.Tick()
+	want(t, "sends", len(s.Acts.IDs()), 1)
+	must(t, s.Feed(renewed(2)))
+	s.Quiet()
+	record := s.Read()
+	want(t, "sends, failures, position", []any{len(s.Acts.IDs()), record["failures"], record["position"]}, []any{3, 3, 2})
+	want(t, "halted on", record["halted"].(map[string]any)["command"], map[string]any{"id": CHARGE, "type": "charge-fine"})
+}
+
+// blueprint-test: R6-3.failed-send-keeps-a-queued-command
+func TestFailedSendKeepsAQueuedCommand(t *testing.T) {
+	s := NewStage(t)
+	s.Put(base(field("outbox", bson.A{charge()})))
+	rival := s.Another()
+	s.Acts.InSend(func() {
+		var doc bson.D
+		if err := rival.Rows().FindOne(context.Background(), bson.D{{Key: "_id", Value: "l1"}}).Decode(&doc); err != nil {
+			t.Errorf("the read store: %v", err)
+			return
+		}
+		acts := NewActs(t)
+		instance, err := process.Stored(acts, esdm.FromBSON(doc).(*esdm.Object))
+		if err != nil {
+			t.Errorf("an instance: %v", err)
+			return
+		}
+		next, err := process.OnEvent(acts, instance, overdue(13))
+		if err != nil || next == nil {
+			t.Errorf("a step: %v", err)
+			return
+		}
+		if applied, err := process.Commit(rival.Rows(), next, process.EventGuard(13)); err != nil || !applied {
+			t.Errorf("a commit: %v %v", applied, err)
+		}
+	})
+	s.Acts.Sends.Set(nil, Boom())
+	s.Tick()
+	record := s.Read()
+	want(t, "outbox, failures, position", []any{outboxIDs(record), record["failures"], record["position"]},
+		[]any{[]string{CHARGE, "loan-watch:l1:13:0"}, 1, 13})
+}
+
+// blueprint-test: R6-6.send-throw-counts-on-instance
+func TestSendThrowCountsOnInstance(t *testing.T) {
+	RecordPauses()
+	s := NewStage(t)
+	s.Put(base(field("outbox", bson.A{charge()})))
+	s.Acts.Sends.Set(nil, Panics)
+	s.Quiet()
+	record := s.Read()
+	halted := record["halted"].(map[string]any)
+	want(t, "sends, failures, attempts", []any{len(s.Acts.IDs()), record["failures"], halted["attempts"]}, []any{3, 3, 3})
+	want(t, "halted on, outbox", []any{halted["command"].(map[string]any)["id"], outboxIDs(record)}, []any{CHARGE, []string{CHARGE}})
+	if message, _ := halted["error"].(string); !strings.Contains(message, "boom") {
+		t.Fatal(text(record))
+	}
+}
+
+// blueprint-test: P1002-2.third-failed-send-halts-the-instance
+func TestThirdFailedSendHaltsTheInstance(t *testing.T) {
+	log := Recorded()
+	RecordPauses()
+	s := NewStage(t)
+	s.Put(base(field("outbox", bson.A{charge(), chargeAs(NEXT)})))
+	s.Acts.Sends.Set([]Does{Boom(), Away(), Boom(), Boom()}, Works)
+	s.Quiet()
+	s.Put(base(field("_id", "l2"), field("outbox", bson.A{chargeAs("loan-watch:l2:1:0")})))
+	s.Quiet()
+	record := s.Read()
+	want(t, "sent", s.Acts.IDs(), []string{CHARGE, CHARGE, CHARGE, CHARGE, "loan-watch:l2:1:0"})
+	halted := record["halted"].(map[string]any)
+	want(t, "failures, halted on, attempts", []any{record["failures"], halted["command"].(map[string]any)["id"], halted["attempts"]}, []any{3, CHARGE, 3})
+	want(t, "outbox", outboxIDs(record), []string{CHARGE, NEXT})
+	critical := 0
+	for _, line := range log.Lines() {
+		if strings.Contains(line, "critical=true") {
+			critical++
+		}
+	}
+	if critical != 1 {
+		t.Fatalf("%d critical lines: %v", critical, log.Lines())
+	}
+}
+
+// blueprint-test: P1002-6.wrong-command-counts
+func TestWrongCommandCounts(t *testing.T) {
+	RecordPauses()
+	s := NewStage(t)
+	for _, refused := range []*esdm.APIError{esdm.InvalidId(), esdm.InvalidInput("amount")} {
+		s.Put(base(field("outbox", bson.A{charge()})))
+		s.Acts.ClearSent()
+		s.Acts.Sends.Set(nil, answers(refused))
+		s.Quiet()
+		record := s.Read()
+		halted := record["halted"].(map[string]any)
+		want(t, "sends, halted on, attempts "+refused.Code(), []any{len(s.Acts.IDs()), halted["command"].(map[string]any)["id"], halted["attempts"]},
+			[]any{3, CHARGE, 3})
+	}
+}
+
+// blueprint-test: R10-4.taken-subject-is-final-for-a-process-manager
+func TestTakenSubjectIsFinalForAProcessManager(t *testing.T) {
+	RecordPauses()
+	log := Recorded()
+	s := NewStage(t)
+	s.Put(base(field("outbox", bson.A{charge()})))
+	s.Acts.Sends.Set(nil, answers(esdm.SubjectNotPristine("/fine/f1")))
+	for range 3 {
+		s.Quiet()
+	}
+	record := s.Read()
+	want(t, "sends, outbox, halted, counted", []any{len(s.Acts.IDs()), len(outboxIDs(record)), record["halted"], has(record, "failures")},
+		[]any{1, 0, nil, false})
+	var warned []string
+	for _, line := range log.Lines() {
+		if strings.Contains(line, "level=WARN") {
+			warned = append(warned, line)
+		}
+	}
+	if len(warned) != 1 || !strings.Contains(warned[0], CHARGE) {
+		t.Fatalf("%v", warned)
+	}
+}
+
+// blueprint-test: P1002-6.lost-race-of-a-reaction-is-retried
+func TestLostRaceOfAProcessIsRetried(t *testing.T) {
+	RecordPauses()
+	s := NewStage(t)
+	s.Put(base(field("outbox", bson.A{charge()})))
+	var turns []Does
+	for range 5 {
+		turns = append(turns, answers(esdm.ConcurrencyConflict("charge-fine")))
+	}
+	turns = append(turns, answers(esdm.ConcurrentWrite("charge-fine", "one-fine", 16)))
+	s.Acts.Sends.Set(turns, Works)
+	s.Quiet()
+	record := s.Read()
+	want(t, "sends, outbox, halted", []any{len(s.Acts.IDs()), len(outboxIDs(record)), record["halted"]}, []any{7, 0, nil})
+	if has(record, "failures") {
+		t.Fatal(text(record))
+	}
+}
+
+// blueprint-test: P1002-6.waiting-command-holds-back-the-next
+func TestWaitingCommandHoldsBackTheNext(t *testing.T) {
+	RecordPauses()
+	s := NewStage(t)
+	s.Put(base(field("outbox", bson.A{charge(), chargeAs(NEXT)})))
+	s.Acts.Sends.Set([]Does{Away(), Away()}, Works)
+	s.Quiet()
+	want(t, "sent", s.Acts.IDs(), []string{CHARGE, CHARGE, CHARGE, NEXT})
+}
+
+// blueprint-test: S3-process.resend-waits-its-delay
+func TestResendWaitsItsDelay(t *testing.T) {
+	s := NewStage(t)
+	s.Put(base(field("outbox", bson.A{charge()})))
+	s.Acts.Sends.Set(nil, answers(esdm.ConcurrencyConflict("charge-fine")))
+	var times []time.Time
+	for len(times) < 5 {
+		s.Tick()
+		if len(s.Acts.IDs()) > len(times) {
+			times = append(times, time.Now())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	for n, atLeast := range []int{500, 1000, 2000, 4000} {
+		if waited := times[n+1].Sub(times[n]); waited < time.Duration(atLeast-25)*time.Millisecond {
+			t.Fatalf("%v for %d", waited, atLeast)
+		}
+	}
+	if has(s.Read(), "failures") {
+		t.Fatal(text(s.Read()))
+	}
+}
+
+// blueprint-test: S3-process.send-and-step-counts-are-apart
+func TestSendAndStepCountsAreApart(t *testing.T) {
+	RecordPauses()
+	s := NewStage(t)
+	s.Put(base(field("outbox", bson.A{charge()}), field("failures", int64(2))))
+	s.Acts.Steps.Set([]Does{Boom(), Boom()}, Works)
+	s.Acts.Sends.Set([]Does{Away()}, Boom())
+	must(t, s.Feed(renewed(2)))
+	record := s.Read()
+	want(t, "halted, failures, position", []any{record["halted"], record["failures"], record["position"]}, []any{nil, 2, 2})
+	s.Quiet()
+	halted := s.Read()["halted"].(map[string]any)
+	want(t, "halted on, attempts", []any{halted["command"].(map[string]any)["id"], halted["attempts"]}, []any{CHARGE, 3})
+}
+
+// blueprint-test: S3-process.instances-step-side-by-side
+func TestInstancesStepSideBySide(t *testing.T) {
+	s := NewStage(t)
+	s.Put(base(field("outbox", bson.A{charge()})))
+	s.Put(base(field("_id", "l2"), field("state", bson.D{field("id", "l2")}), field("timers", bson.D{field("remind", due())}),
+		field("nextDue", "2020-01-01T00:00:00.000Z")))
+	hang := make(chan struct{})
+	t.Cleanup(func() { close(hang) })
+	var sends atomic.Int64
+	s.Acts.InSend(func() {
+		if sends.Add(1) == 1 {
+			<-hang
+		}
+	})
+	ctx := context.Background()
+	if _, err := s.Rows().UpdateOne(ctx, bson.D{{Key: "_id", Value: "l2"}}, bson.D{{Key: "$set", Value: bson.D{{Key: "halted", Value: "wait"}}}}); err != nil {
+		t.Fatal(err)
+	}
+	must(t, s.Engine.Tick())
+	eventually(t, "the first send hangs", func() bool { return slices.Equal(s.Acts.IDs(), []string{CHARGE}) })
+	if _, err := s.Rows().UpdateOne(ctx, bson.D{{Key: "_id", Value: "l2"}}, bson.D{{Key: "$set", Value: bson.D{{Key: "halted", Value: nil}}}}); err != nil {
+		t.Fatal(err)
+	}
+	must(t, s.Feed(of("l2", held(5))))
+	must(t, s.Engine.Tick())
+	eventually(t, "the timer of the second is sent", func() bool { return slices.Contains(s.Acts.IDs(), "loan-watch:l2:a1:0") })
+	second := s.Record("l2")
+	want(t, "position, held for, timers", []any{second["position"], second["state"].(map[string]any)["heldFor"], second["timers"]},
+		[]any{5, "r2", map[string]any{}})
+}
+
+// blueprint-test: S4.eight-instances-send-at-once
+func TestEightInstancesSendAtOnce(t *testing.T) {
+	s := NewStage(t)
+	// Two managers of one worker share its slots.
+	other := s.Store.DB.Client().Database(s.name + "b")
+	t.Cleanup(func() { _ = other.Drop(context.Background()) })
+	registry := esdm.NewRegistry(other, []string{PM}, []string{NAME})
+	registry.SetReached(PM, ptr(int64(1000)))
+	first, second := s.Engine, process.NewEngine(registry, nil, s.Acts)
+	var atOnce, most atomic.Int64
+	door := make(chan struct{}, 24)
+	s.Acts.InSend(func() {
+		now := atOnce.Add(1)
+		for peak := most.Load(); now > peak && !most.CompareAndSwap(peak, now); peak = most.Load() {
+		}
+		<-door
+		atOnce.Add(-1)
+	})
+	for n, engine := range []*process.Engine{first, second} {
+		var records []any
+		for i := n * 12; i < n*12+12; i++ {
+			records = append(records, base(field("_id", "i"+strconv.Itoa(i)), field("outbox", bson.A{chargeAs(fmt.Sprintf("c%02d", i))})))
+		}
+		if _, err := engine.Rows().InsertMany(context.Background(), records); err != nil {
+			t.Fatal(err)
+		}
+		must(t, engine.Tick())
+	}
+	eventually(t, "eight sends", func() bool { return atOnce.Load() == 8 })
+	time.Sleep(300 * time.Millisecond)
+	want(t, "at once", atOnce.Load(), 8)
+	for range 24 {
+		door <- struct{}{}
+	}
+	eventually(t, "every send", func() bool { return !first.IsBusy() && !second.IsBusy() })
+	sent := s.Acts.IDs()
+	slices.Sort(sent)
+	var all []string
+	for i := range 24 {
+		all = append(all, fmt.Sprintf("c%02d", i))
+	}
+	want(t, "most, sent", []any{most.Load(), sent}, []any{8, all})
+}
+
+// blueprint-test: P0006-6.sent-command-is-not-repeated-after-a-crash
+func TestSentCommandIsNotRepeatedAfterACrash(t *testing.T) {
+	s := NewStage(t).OnFreshLog()
+	s.Acts.Really = s.Events
+	ctx := context.Background()
+	events := func(ty string) []esdm.StoredEvent {
+		t.Helper()
+		recent, err := s.Events.Recent(ctx, 100_000)
+		if err != nil {
+			t.Fatalf("the events: %v", err)
+		}
+		var out []esdm.StoredEvent
+		for _, event := range slices.Backward(recent) {
+			if event.Type == ty {
+				out = append(out, event)
+			}
+		}
+		return out
+	}
+	s.Put(base(field("outbox", bson.A{charge()})))
+	s.Quiet()
+	var causes []string
+	for _, fine := range events("library.fine.fine-charged") {
+		causes = append(causes, fine.Causation())
+	}
+	want(t, "causes", causes, []string{CHARGE})
+	s.Put(base(field("outbox", bson.A{charge()})))
+	s.Quiet()
+	record := s.Read()
+	want(t, "outbox, fines, sends", []any{len(outboxIDs(record)), len(events("library.fine.fine-charged")), len(s.Acts.IDs())}, []any{0, 1, 2})
+	if has(record, "failures") || record["halted"] != nil {
+		t.Fatal(text(record))
+	}
+
+	dueAt, remindAt := "2099-02-01T00:00:00.000Z", "2099-01-29T00:00:00.000Z"
+	loan := esdm.NewObject("copyId", "c1", "readerId", "r1", "email", "a@example.org", "title", "t", "dueAt", dueAt, "remindAt", remindAt)
+	opened, refused := circulation.RunOpenLoan(ctx, s.Events, loan, "c", nil)
+	if refused != nil {
+		t.Fatalf("a loan: %v", refused)
+	}
+	loanID := plain(opened).(map[string]any)["id"]
+	for _, renewal := range []struct {
+		id     string
+		stored int
+	}{{"loan-watch:l1:2:0", 1}, {"loan-watch:l1:2:0", 1}, {"loan-watch:l1:3:0", 2}} {
+		renew := bson.D{field("id", renewal.id), field("command", "renew-loan"), field("type", "library.loan.renew-loan"),
+			field("data", bson.D{field("id", loanID), field("dueAt", dueAt), field("remindAt", remindAt)})}
+		s.Put(base(field("outbox", bson.A{renew})))
+		s.Quiet()
+		record := s.Read()
+		renewed := len(events("library.loan.loan-renewed"))
+		if renewed != renewal.stored || len(outboxIDs(record)) > 0 || has(record, "failures") {
+			t.Fatalf("%s: %d %s", renewal.id, renewed, text(record))
+		}
+	}
+}
+
+// blueprint-test: S3-process.ticks-do-not-overlap
+func TestTicksDoNotOverlap(t *testing.T) {
+	s := NewStage(t)
+	s.Put(base(field("timers", bson.D{field("remind", due())}), field("nextDue", "2020-01-01T00:00:00.000Z")))
+	reads := func() int {
+		n := 0
+		for _, find := range s.Store.Taken("find") {
+			if strings.Contains(find.Lookup("filter").String(), "$lte") {
+				n++
+			}
+		}
+		return n
+	}
+	reads()
+	// Every read of the tick takes three intervals.
+	s.Store.Delay(t, []string{"find"}, 100, 750)
+	stop, _ := clockOf(s.Engine)
+	time.Sleep(process.Tick * 10)
+	go stop()
+	if n := reads(); n > 2 {
+		t.Fatalf("a tick began beside another: %d reads", n)
+	}
+	s.Store.Delay(t, []string{"find"}, 1, 0)
+	eventually(t, "the lanes are empty", func() bool { return !s.Engine.IsBusy() })
+	s.Quiet()
+	want(t, "sent", s.Acts.IDs(), []string{"loan-watch:l1:a1:0"})
+}
+
+// blueprint-test: R8-4.far-timer-does-not-spin
+func TestFarTimerDoesNotSpin(t *testing.T) {
+	s := NewStage(t)
+	var reads []int
+	for _, far := range []bool{false, true} {
+		if far {
+			due := esdm.ISO(time.Now().Add(30 * 24 * time.Hour))
+			s.Put(base(field("timers", bson.D{field("remind", bson.D{field("armingId", "a1"), field("due", due)})}), field("nextDue", due)))
+		}
+		s.Store.Taken("find")
+		stop, _ := clockOf(s.Engine)
+		time.Sleep(3 * time.Second)
+		stop()
+		reads = append(reads, len(s.Store.Taken("find")))
+	}
+	if reads[1] >= reads[0]*2 {
+		t.Fatalf("%v", reads)
+	}
+}
+
+// blueprint-test: R8-5.failed-background-read-is-survived
+func TestFailedBackgroundReadIsSurvived(t *testing.T) {
+	log := Recorded()
+	for _, code := range []int{0, 96} {
+		s := NewStage(t)
+		// Waits for the other tests that use the fail point, before the time counts.
+		s.Store.Heal(t)
+		stop, finished := clockOf(s.Engine)
+		time.Sleep(100 * time.Millisecond)
+		event := opened(1)
+		event.Data = esdm.Clone(event.Data).(*esdm.Object)
+		event.Data.Set("remindAt", esdm.ISO(time.Now().Add(1200*time.Millisecond)))
+		must(t, s.Feed(event))
+		armed := time.Now()
+		if code == 0 {
+			s.Store.Lose(t, []string{"find"}, 4)
+		} else {
+			s.Store.Refuse(t, []string{"find"}, 2, code)
+		}
+		eventually(t, "the timer fires", func() bool { return len(s.Acts.IDs()) > 0 })
+		if fired := time.Since(armed); fired >= 8*time.Second || finished() {
+			t.Fatalf("%d %v %v", code, fired, log.Lines())
+		}
+		told := slices.ContainsFunc(log.Lines(), func(line string) bool {
+			return strings.Contains(line, "the next timer was not read") || strings.Contains(line, "the timer tick failed")
+		})
+		// The driver repeats a read on a lost connection until the deadline of the call, so the engine never sees that one.
+		if !told && code != 0 {
+			t.Fatalf("%d: %v", code, log.Lines())
+		}
+		stop()
+	}
+}

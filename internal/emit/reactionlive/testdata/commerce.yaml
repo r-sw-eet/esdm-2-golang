@@ -1,0 +1,40 @@
+# An approved order ships through the policy fulfil; a cancelled one sends nothing.
+app: commerce
+steps:
+  - name: place-o1
+    post: sales/place-order
+    body: { customer: "ACME", total: 50 }
+    capture: O1
+  - name: approve-unpaid
+    post: sales/approve-order
+    body: { id: "$O1" }
+  - name: pay-o1
+    post: sales/pay-order
+    body: { id: "$O1", paidAmount: 50 }
+  - name: approve-o1
+    post: sales/approve-order
+    body: { id: "$O1" }
+  - name: shipment-registered
+    get: warehouse/list-shipments
+    poll: true
+    capture: S1
+  - name: pack
+    post: warehouse/pack-shipment
+    body: { id: "$S1", weight: 3.25 }
+  - name: dispatch
+    post: warehouse/dispatch-shipment
+    body: { id: "$S1" }
+  - name: place-o2
+    post: sales/place-order
+    body: { customer: "Initech", total: 12 }
+    capture: O2
+  - name: cancel-o2
+    post: sales/cancel-order
+    body: { id: "$O2" }
+  - name: approve-cancelled
+    post: sales/approve-order
+    body: { id: "$O2" }
+checkpoints:
+  - get: sales/list-orders
+  - get: warehouse/list-shipments
+  - get: "warehouse/get-shipment?id=$S1"

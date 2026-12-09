@@ -1,0 +1,83 @@
+package main
+
+// The kit of the tests that run inside a generated app, copied there by the package contract/write.
+
+import (
+	"context"
+	"encoding/json"
+	"strconv"
+	"testing"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+
+	"__MODULE__/esdm"
+)
+
+// cwApp is the app on the stores of the test, probed and with its indexes; placed also stores the start positions.
+func cwApp(t *testing.T, placed bool) *app {
+	t.Helper()
+	a, refused := stores(settingsFromEnv())
+	if refused != nil {
+		t.Fatal(refused.message)
+	}
+	t.Cleanup(a.read.Close)
+	ctx := context.Background()
+	if refused := ProbeStores(ctx, a); refused != nil {
+		t.Fatal(refused.message)
+	}
+	if err := indexes(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	if placed {
+		if refused := prepare(ctx, a); refused != nil {
+			t.Fatal(refused.message)
+		}
+	}
+	return a
+}
+
+// cwEvent is an event as the feed gives it, at a position of the log.
+func cwEvent(position int64, ty, subject, payload string) esdm.StoredEvent {
+	return esdm.StoredEvent{ID: strconv.FormatInt(position, 10), Type: ty, Subject: subject, Source: "https://esdm-extensions.io/test",
+		Time: "2026-01-01T00:00:00.000Z", Data: json.RawMessage(`{"payload":` + payload + `}`)}
+}
+
+func cwEventually(t *testing.T, what string, holds func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		if holds() {
+			return
+		}
+	}
+	t.Fatalf("never: %s", what)
+}
+
+// cwRows are the documents of a collection, in the order of their keys.
+func cwRows(t *testing.T, db *mongo.Database, collection string) []bson.M {
+	t.Helper()
+	found, err := db.Collection(collection).Find(context.Background(), bson.D{}, options.Find().SetSort(bson.D{{Key: "_id", Value: 1}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []bson.M
+	if err := found.All(context.Background(), &rows); err != nil {
+		t.Fatal(err)
+	}
+	return rows
+}
+
+// cwWatched is the read store of the test through a client of its own that tells each command before it is sent.
+func cwWatched(t *testing.T, tell func(command string)) *mongo.Database {
+	t.Helper()
+	s := settingsFromEnv()
+	monitor := &cwMonitor{tell: tell}
+	client, err := mongo.Connect(options.Client().ApplyURI(s.mongoURL).SetMonitor(monitor.events()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Disconnect(context.Background()) })
+	return client.Database(s.mongoDB)
+}

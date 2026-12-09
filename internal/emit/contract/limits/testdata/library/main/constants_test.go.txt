@@ -1,0 +1,75 @@
+package main
+
+import (
+	"testing"
+	"time"
+
+	"__MODULE__/esdm"
+	"__MODULE__/process"
+)
+
+// limSame fails the test for each value that is not the one of the blueprint.
+func limSame(t *testing.T, name string, got, want any) {
+	t.Helper()
+	if got != want {
+		t.Errorf("%s is %v, not %v", name, got, want)
+	}
+}
+
+func limMs(d time.Duration) int64 { return d.Milliseconds() }
+
+func TestConstantsHaveTheirValues(t *testing.T) {
+	limSame(t, "DETERMINISTIC_ATTEMPTS", esdm.DeterministicAttempts, 3)
+	limSame(t, "INITIAL_DELAY_MS", limMs(esdm.InitialDelay), int64(500))
+	limSame(t, "MAX_DELAY_MS", limMs(esdm.MaxDelay), int64(30_000))
+	limSame(t, "DEGRADED_AFTER_MS", limMs(esdm.DegradedAfter), int64(300_000))
+	limSame(t, "MUTATE_ATTEMPTS", esdm.Attempts, 3)
+	limSame(t, "BOUNDARY_ATTEMPTS", esdm.BoundaryAttempts, 16)
+	limSame(t, "BOUNDARY_PAUSE_MS", limMs(esdm.BoundaryPause), int64(25))
+	limSame(t, "BOUNDARY_MAX_PAUSE_MS", limMs(esdm.MaxBoundaryPause), int64(1_000))
+	limSame(t, "CAUSE_DEPTH", esdm.MaxCauses, 32)
+	limSame(t, "UNREADABLE_ERROR", esdm.UnreadableError, "unreadable error")
+	limSame(t, "IN_FLIGHT", esdm.InFlight, 16)
+	limSame(t, "WINDOW", esdm.WindowSize, 1024)
+	limSame(t, "WINDOW_BYTES", esdm.WindowBytes, 67_108_864)
+	limSame(t, "STOP_DEADLINE_MS", limMs(esdm.StopDeadline), int64(8_000))
+	limSame(t, "STOP_DEADLINE_MS of the process", limMs(stopDeadline), int64(8_000))
+	limSame(t, "SAVE_EVERY_MS", limMs(esdm.SaveEvery), int64(100))
+	limSame(t, "STANDSTILL_MS", limMs(esdm.StandstillAfter), int64(30_000))
+	limSame(t, "RELEASE_POLL_MS", limMs(esdm.ReleasePoll), int64(1_000))
+	limSame(t, "MAX_BODY_DEPTH", esdm.MaxBodyDepth, 100)
+	limSame(t, "MAX_BODY_BYTES", esdm.MaxBodyBytes, 1_048_576)
+	limSame(t, "MAX_ID_LENGTH", esdm.MaxIDLength, 200)
+	limSame(t, "UPGRADE_BATCH", esdm.UpgradeBatch, 500)
+	limSame(t, "DELETED_KEEP_MS", limMs(esdm.DeletedKeep), int64(86_400_000))
+	limSame(t, "DELETED_SWEEP_MS", limMs(esdm.DeletedSweep), int64(3_600_000))
+	limSame(t, "HEARTBEAT_EVERY_MS", limMs(beatEvery), int64(5_000))
+	limSame(t, "HEARTBEAT_STALE_MS", limMs(aliveWithin), int64(30_000))
+	limSame(t, "WORKER_BEAT_EVERY_MS", limMs(workerBeatEvery), int64(10_000))
+	limSame(t, "WORKER_BEAT_STALE_MS", limMs(esdm.WorkerBeatStale), int64(60_000))
+	limSame(t, "a worker loop that stands still", limMs(standsStill), int64(30_000))
+	limSame(t, "HEALTH_READ_DEADLINE_MS", limMs(healthDeadline), int64(2_000))
+	limSame(t, "WRITE_DEADLINE_MS of a boundary", limMs(esdm.BoundaryDeadline), int64(20_000))
+	limSame(t, "READ_DATABASE", settingsFromEnv().mongoDB, "app")
+	limSame(t, "maxPoolSize", esdm.MongoPool, 100)
+	limSame(t, "maxWaitTimeMS", limMs(esdm.MongoWait), int64(5_000))
+	limSame(t, "maxConnectionLifeTimeMS", limMs(esdm.MongoLife), int64(30_000))
+	limSame(t, "connectTimeoutMS", limMs(esdm.MongoConnect), int64(10_000))
+	limSame(t, "readTimeoutMS", limMs(esdm.MongoRead), int64(10_000))
+	if selection := esdm.ReadStoreOptions("mongodb://localhost").ServerSelectionTimeout; selection == nil || limMs(*selection) != 5_000 {
+		t.Errorf("READ_STORE_DEADLINE_MS is %v", selection)
+	}
+	limSame(t, "COMMIT_RACES", process.CommitRaces, 16)
+	limSame(t, "TICK_MS", limMs(process.Tick), int64(250))
+	limSame(t, "MAX_WAKE_MS", limMs(process.MaxWake), int64(3_600_000))
+	limSame(t, "MAX_DISPATCHES", process.MaxDispatches, 8)
+	limSame(t, "HALTED_LIST_CAP", esdm.HaltedListCap, 100)
+	limSame(t, "LOGGED_ANSWER_CHARS", esdm.LoggedAnswerChars, 2_000)
+	limSame(t, "HANDLER_ROUNDS", esdm.HandlerRounds, 2)
+	limSame(t, "HANDLER_ROUND_PAUSE_MS", limMs(esdm.HandlerRoundPause), int64(1_000))
+	limSame(t, "OUTBOUND_TIMEOUT_MS", limMs(esdm.OutboundTimeout), int64(10_000))
+	limSame(t, "FOLDED_LIMIT", esdm.FoldedLimit, 50_000)
+	limSame(t, "FACTOR_LIMIT", esdm.FactorLimit, 200_000)
+	limSame(t, "OTel export interval", limMs(esdm.ExportInterval), int64(10_000))
+	limStoreConstants(t)
+}

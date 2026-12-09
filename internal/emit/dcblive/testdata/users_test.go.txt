@@ -1,0 +1,151 @@
+package dcb_test
+
+// The live tests of the boundary of examples/users inside its generated app.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync/atomic"
+	"testing"
+
+	"__MODULE__/dcb"
+	"__MODULE__/esdm"
+	"__MODULE__/identity"
+)
+
+const registered = "accounts.user.registered"
+
+func register(t *testing.T, store *esdm.Store, email string) answer {
+	t.Helper()
+	return send(t, store, identity.AcceptRegisterUser, fmt.Sprintf(`{"email":%s,"name":"N"}`, quoted(email)))
+}
+
+func rivalRegistered(t *testing.T, store *esdm.Store, id, email string) {
+	t.Helper()
+	data := esdm.NewObject("id", id, "email", email, "name", "R", "status", "active")
+	if err := fact(t, store, "/user/"+id, registered, data); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func rivalRemoved(t *testing.T, store *esdm.Store, id, email string) {
+	t.Helper()
+	if err := fact(t, store, "/user/"+id, "accounts.user.removed", esdm.NewObject("id", id, "email", email, "status", "removed")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// rivals take the address and free it again before each of the first times writes; the number of writes so far.
+func rivals(t *testing.T, store *esdm.Store, email string, times int64) *atomic.Int64 {
+	var tries atomic.Int64
+	var inside atomic.Bool
+	esdm.SetAppendBegins(func(string) {
+		if inside.Swap(true) {
+			return
+		}
+		defer inside.Store(false)
+		n := tries.Add(1) - 1
+		if n < times {
+			id := fmt.Sprintf("r%s-%d", nonce, n)
+			rivalRegistered(t, store, id, email)
+			rivalRemoved(t, store, id, email)
+		}
+	})
+	t.Cleanup(func() { esdm.SetAppendBegins(nil) })
+	return &tries
+}
+
+// own counts the users the app registered itself for an address.
+func own(t *testing.T, store *esdm.Store, email string) int {
+	t.Helper()
+	events, err := store.Recent(context.Background(), 500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, e := range events {
+		if p := e.PayloadObject(); e.Type == registered && p.At("email") == email && p.At("name") == "N" {
+			n++
+		}
+	}
+	return n
+}
+
+func TestEveryCharacterOfAKeyIsData(t *testing.T) {
+	store := liveStore(t)
+	keys := []string{"a\" || true || \"@x", "a\\@x", "a\\\"@x", "a\\\\\"@x", "a'@x", "a\n@x", "a\r@x", "a\t@x", "a\u0001@x", "a\u0008\u000c@x",
+		"a\\n@x", "a\\u0041@x", "aA@x", "a${x}%_@x", "ü@x", "ü@x", "😀@x", "a @x", "a{x}@x"}
+	for _, key := range keys {
+		key = nonce + key
+		if got := register(t, store, key).told(); got != "200" {
+			t.Errorf("%q first: %s", key, got)
+		}
+		if got := register(t, store, key).told(); got != "409 INVARIANT_VIOLATION at-most-one-user" {
+			t.Errorf("%q again: %s", key, got)
+		}
+	}
+}
+
+func TestGuardReadsOnlyItsInstance(t *testing.T) {
+	store := liveStore(t)
+	// The checked position ends in 9 and the next event in 0, so a comparison of texts would take 10 for before 9.
+	for h := head(t, store); (h+2)%10 != 0 || h < 8; h = head(t, store) {
+		if err := fact(t, store, "/none/"+nonce, "test.row.none", esdm.NewObject()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old, a, a1, a2 := nonce+"old@x", nonce+"a@x", nonce+"a1@x", nonce+"a2@x"
+	rivalRegistered(t, store, "old"+nonce, old)
+	rivalRemoved(t, store, "old"+nonce, old)
+	for i, c := range []struct{ email, kind string }{{a, "own"}, {old, "older"}, {a1, "other"}, {a2, "type"}} {
+		id := fmt.Sprintf("g%s-%d", nonce, i)
+		data := esdm.NewObject("id", id, "email", c.email, "name", "G", "status", "active")
+		conditions, _, refused := dcb.Guard(context.Background(), store, "register-user", []esdm.Written{{Type: registered, Payload: data}}, dcb.Rules{})
+		if refused != nil {
+			t.Fatalf("%s: %s", c.kind, refused)
+		}
+		switch c.kind {
+		case "own":
+			rivalRegistered(t, store, "x1"+nonce, a)
+		case "other":
+			rivalRegistered(t, store, "x2"+nonce, nonce+"b@x")
+		case "type":
+			if err := fact(t, store, "/row/"+nonce, "test.row.a", esdm.NewObject("email", a2)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		err := fact(t, store, "/user/"+id, registered, data, conditions...)
+		var lost *esdm.PreconditionFailed
+		switch {
+		case errors.As(err, &lost) && c.kind == "own":
+		case err == nil && c.kind != "own":
+		default:
+			t.Errorf("%s: %v", c.kind, err)
+		}
+	}
+}
+
+func TestChangedBoundaryIsReadAgain(t *testing.T) {
+	store := liveStore(t)
+	email := nonce + "again@x"
+	tries := rivals(t, store, email, 1)
+	got := register(t, store, email)
+	if got.told() != "200" || tries.Load() != 2 || own(t, store, email) != 1 {
+		t.Fatalf("%s after %d writes, %d own", got.told(), tries.Load(), own(t, store, email))
+	}
+}
+
+func TestSixteenLostRacesNameTheBoundary(t *testing.T) {
+	store := liveStore(t)
+	email := nonce + "lost@x"
+	tries := rivals(t, store, email, 100)
+	got := register(t, store, email)
+	want := `{"error":"CONFLICT","message":"register-user lost 16 concurrent writes on one-user-per-email","details":{"errorCode":"CONCURRENT_WRITE","command":"register-user","boundary":"one-user-per-email"}}`
+	if esdm.Text(got.body) != want || got.status != 409 {
+		t.Errorf("%d %s", got.status, esdm.Text(got.body))
+	}
+	if tries.Load() != 16 || own(t, store, email) != 0 {
+		t.Errorf("%d writes, %d own", tries.Load(), own(t, store, email))
+	}
+}

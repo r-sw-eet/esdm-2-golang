@@ -1,0 +1,42 @@
+package esdm
+
+import (
+	"net/http"
+	"os/exec"
+	"strings"
+	"testing"
+)
+
+// kitFirstPosition is where the first event of an empty store stands.
+const kitFirstPosition = 0
+
+// kitFreshStore is an EventSourcingDB of this test alone; it goes with the test.
+func kitFreshStore(t *testing.T) *Store {
+	t.Helper()
+	name, token := kitPrefix()+"-esdb-fresh-"+kitHex(4), kitHex(20)
+	docker := func(args ...string) string {
+		out, err := exec.Command("docker", args...).Output()
+		if err != nil {
+			t.Fatalf("docker %s: %v", args[0], err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	// In memory: the store refuses writes while its disk has less than 1 GiB free.
+	docker("run", "-d", "--rm", "--name", name, "-p", "127.0.0.1::3000", "--tmpfs", "/data:rw,mode=1777", "thenativeweb/eventsourcingdb:1.3.0", "run",
+		"--api-token="+token, "--http-enabled", "--https-enabled=false", "--data-directory", "/data")
+	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", "-v", name).Run() })
+	address := strings.Split(docker("port", name, "3000/tcp"), "\n")[0]
+	kitEventually(t, "the event store answers", func() bool {
+		answer, err := http.Get("http://" + address + "/api/v2/system/ping")
+		if err != nil {
+			return false
+		}
+		_ = answer.Body.Close()
+		return answer.StatusCode == http.StatusOK
+	})
+	store, err := NewStore("http://"+address, token, "https://it")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store
+}

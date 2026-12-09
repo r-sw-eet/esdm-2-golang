@@ -1,0 +1,644 @@
+package listing
+
+// The search tests that compare with a scan or run under lost store calls, copied into the generated search app by
+// the contract tests of package search and built with the tag esdmscan.
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/event"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+
+	"search/esdm"
+)
+
+func mongoURL(t *testing.T) string {
+	t.Helper()
+	uri := os.Getenv("ESDM_IT_MONGO_URL")
+	if uri == "" {
+		t.Skip("ESDM_IT_MONGO_URL is not set")
+	}
+	return uri
+}
+
+// connected is a client of the test MongoDB with more options, disconnected at the end of the test.
+func connected(t *testing.T, more *options.ClientOptions) *mongo.Client {
+	t.Helper()
+	client, err := mongo.Connect(options.Client().ApplyURI(mongoURL(t)), more)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Disconnect(context.Background()) })
+	return client
+}
+
+// freshDB is a database of its own for one test, with the indexes of both read models.
+func freshDB(t *testing.T, client *mongo.Client) *mongo.Database {
+	t.Helper()
+	db := client.Database(fmt.Sprintf("search_scan_%d", time.Now().UnixNano()))
+	esdm.Restarted()
+	for _, model := range []*esdm.ReadModel{Companies, CompaniesTuned} {
+		if err := esdm.EnsureIndexes(context.Background(), db, model); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { _ = db.Drop(context.Background()) })
+	return db
+}
+
+func listed(n int64, row any) esdm.StoredEvent {
+	return esdm.StoredEvent{ID: fmt.Sprint(n), Type: "directory.company.listed", Data: []byte(`{"payload":` + esdm.Text(row) + `}`)}
+}
+
+func documents(t *testing.T, c *mongo.Collection, filter bson.D) []bson.D {
+	t.Helper()
+	cursor, err := c.Find(context.Background(), filter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var docs []bson.D
+	if err := cursor.All(context.Background(), &docs); err != nil {
+		t.Fatal(err)
+	}
+	return docs
+}
+
+// plain is a value as JSON decodes it, so two answers compare without the order of their keys.
+func plain(t *testing.T, value any) any {
+	t.Helper()
+	var out any
+	if err := json.Unmarshal([]byte(esdm.Text(value)), &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// wordsIn are the stored words of the rows in the given parts and fields.
+func wordsIn(rows []bson.D, parts, fields []string) map[string]bool {
+	out := map[string]bool{}
+	for _, doc := range rows {
+		row := esdm.FromBSON(doc).(*esdm.Object)
+		for _, part := range parts {
+			lists, _ := row.At(part).(*esdm.Object)
+			for _, field := range fields {
+				if lists == nil {
+					continue
+				}
+				words, _ := lists.At(field).([]any)
+				for _, word := range words {
+					out[word.(string)] = true
+				}
+			}
+		}
+	}
+	return out
+}
+
+func sortOf(text string) []esdm.SortKey {
+	name := esdm.SortKey{Field: "name", Text: true}
+	switch text {
+	case "name":
+		return []esdm.SortKey{name}
+	case "-listedOn":
+		return []esdm.SortKey{{Field: "listedOn", Descending: true}}
+	case "distance":
+		return []esdm.SortKey{{Kind: esdm.ByDistance}}
+	}
+	return []esdm.SortKey{{Kind: esdm.ByRelevance}, name}
+}
+
+// wholeReads counts the rows of one collection that come back whole, which only a whole row has a description.
+type wholeReads struct {
+	mu         sync.Mutex
+	collection string
+	asked      map[int64]string
+	whole      int
+}
+
+func (w *wholeReads) monitor() *event.CommandMonitor {
+	return &event.CommandMonitor{
+		Started: func(_ context.Context, e *event.CommandStartedEvent) {
+			collection, _ := e.Command.Lookup(e.CommandName).StringValueOK()
+			if e.CommandName == "getMore" {
+				collection, _ = e.Command.Lookup("collection").StringValueOK()
+			}
+			w.mu.Lock()
+			w.asked[e.RequestID] = collection
+			w.mu.Unlock()
+		},
+		Succeeded: func(_ context.Context, e *event.CommandSucceededEvent) {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			if w.asked[e.RequestID] != w.collection {
+				return
+			}
+			for _, batch := range []string{"firstBatch", "nextBatch"} {
+				docs, ok := e.Reply.Lookup("cursor", batch).ArrayOK()
+				if !ok {
+					continue
+				}
+				values, _ := docs.Values()
+				for _, value := range values {
+					w.whole += wholeIn(value)
+				}
+			}
+		},
+	}
+}
+
+// wholeIn is 1 for a whole row, or for a row of a page as the store splits it off under `items`.
+func wholeIn(value bson.RawValue) int {
+	doc, ok := value.DocumentOK()
+	if !ok {
+		return 0
+	}
+	if item, ok := doc.Lookup("items").DocumentOK(); ok {
+		doc = item
+	}
+	if _, err := doc.LookupErr("description"); err == nil {
+		return 1
+	}
+	return 0
+}
+
+func (w *wholeReads) start(collection string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.collection, w.whole = collection, 0
+}
+
+func (w *wholeReads) count() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.whole
+}
+
+func searchVectors(t *testing.T) *esdm.Object {
+	t.Helper()
+	dir := os.Getenv("FAMILY_DIR")
+	if dir == "" {
+		t.Fatal("FAMILY_DIR is not set")
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "vectors", "search.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	read, err := esdm.ParseJSON(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return read.(*esdm.Object)
+}
+
+func joined(parts ...string) string {
+	var out []string
+	for _, part := range parts {
+		if part != "" {
+			out = append(out, part)
+		}
+	}
+	return strings.Join(out, "&")
+}
+
+func TestNarrowedSearchAnswersLikeAScan(t *testing.T) {
+	reads := &wholeReads{asked: map[int64]string{}}
+	db := freshDB(t, connected(t, options.Client().SetMonitor(reads.monitor())))
+	ctx := context.Background()
+	suite := searchVectors(t)
+	data := suite.At("data").(*esdm.Object)
+	for i, row := range data.At("rows").([]any) {
+		for _, project := range []func(context.Context, *mongo.Database, esdm.StoredEvent) error{ProjectCompanies, ProjectCompaniesTuned} {
+			if err := project(ctx, db, listed(int64(i+1), row)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	cases := map[string]*esdm.Object{}
+	for _, c := range suite.At("cases").([]any) {
+		cases[c.(*esdm.Object).At("id").(string)] = c.(*esdm.Object).At("input").(*esdm.Object)
+	}
+	asks, words := 0, 0
+	for _, place := range data.At("sample").([]any) {
+		place := place.(*esdm.Object)
+		input := cases[place.At("case").(string)]
+		query := input.At("query").(string)
+		pick := func(part, key string) string {
+			i, _ := strconv.Atoi(string(place.At(key).(json.Number)))
+			return data.At(part).(*esdm.Object).At(query).([]any)[i].(string)
+		}
+		request := joined(input.At("words").(string), input.At("filter").(string), pick("orders", "order"), pick("pages", "page"))
+		given, err := url.ParseQuery(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tuned := query == "find-companies-tuned"
+		derived, schema, facets, ask := companiesDerived, findCompaniesParams, []string{"district", "branchCodes"}, QueryFindCompanies
+		if tuned {
+			derived, schema, facets, ask = companiesTunedDerived, findCompaniesTunedParams, nil, QueryFindCompaniesTuned
+		}
+		model := derived.Model
+		rows := documents(t, model.Rows(db), bson.D{})
+		districts, branch := given["districts"], given.Get("branch")
+		admitted := func(except string) []bson.D {
+			var out []bson.D
+			for _, doc := range rows {
+				row := esdm.FromBSON(doc).(*esdm.Object)
+				inDistrict := len(districts) == 0 || except == "district" || slices.Contains(districts, fmt.Sprint(row.At("district")))
+				codes, _ := row.At("branchCodes").([]any)
+				inBranch := branch == "" || except == "branchCodes" || slices.Contains(codes, any(branch))
+				if inDistrict && inBranch {
+					out = append(out, doc)
+				}
+			}
+			return out
+		}
+		fields := make([]string, 0, len(derived.Search.Fields))
+		for _, f := range derived.Search.Fields {
+			fields = append(fields, f.Field)
+		}
+		stored := wordsIn(rows, []string{"_words", "_second"}, fields)
+		branches := wordsIn(rows, []string{"_words"}, derived.Search.BranchFields)
+		params, refused := esdm.ParseParams(query, schema, request)
+		if refused != nil {
+			t.Fatalf("%s?%s: %s", query, request, refused.Message)
+		}
+		search := esdm.Search{Query: query, Derived: derived, Params: params, Facets: facets, Sort: sortOf(given.Get("sort"))}
+		perFacet := make([][]bson.D, len(facets))
+		for i, facet := range facets {
+			perFacet[i] = admitted(facet)
+		}
+		scan := search.Scan(stored, branches, admitted(""), perFacet)
+		reads.start(model.Collection)
+		answer, failed := ask(ctx, db, request)
+		if failed != nil {
+			t.Fatalf("%s?%s: %d %s", query, request, failed.Status, failed.Message)
+		}
+		whole := reads.count()
+		ids := []any{}
+		for _, item := range answer.At("items").([]any) {
+			ids = append(ids, item.(*esdm.Object).At("id"))
+		}
+		shown := esdm.NewObject("total", answer.At("total"), "ids", ids)
+		for _, key := range []string{"facets", "hits"} {
+			if answer.Has(key) {
+				shown.Set(key, answer.At(key))
+			}
+		}
+		if got, want := plain(t, shown), plain(t, scan); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s?%s:\n the app %s\n a scan  %s", query, request, esdm.Text(shown), esdm.Text(scan))
+		}
+		if n := len(scan.At("ids").([]any)); whole != n {
+			t.Errorf("%s?%s: %d rows read whole, the page has %d", query, request, whole, n)
+		}
+		if given.Has("q") {
+			words++
+		}
+		asks++
+	}
+	if asks != 44 || words <= 20 {
+		t.Fatalf("%d requests, %d with words", asks, words)
+	}
+}
+
+// lose is the next number of the sequence of the fault tests, below n.
+func lose(state *uint64, n uint64) uint64 {
+	*state = *state * 48271 % 2147483647
+	return *state % n
+}
+
+func drawn(seed uint64) uint64 {
+	state := seed
+	for range 10 {
+		lose(&state, 1)
+	}
+	return state
+}
+
+// faultable are the commands a lane may lose: the reads and writes of rows and words, not the talk of the driver.
+var faultable = map[string]bool{"find": true, "aggregate": true, "getMore": true, "insert": true, "update": true, "delete": true,
+	"findAndModify": true, "distinct": true, "count": true}
+
+// lane is one writer whose calls of the read store are lost by chance: the call itself, or the answer after the store
+// did it. A lost one answers an error.
+type lane struct {
+	mu    sync.Mutex
+	state uint64
+	lost  atomic.Int64
+}
+
+func (l *lane) pick(n uint64) uint64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return lose(&l.state, n)
+}
+
+func (l *lane) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	conn, err := (&net.Dialer{}).DialContext(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	return &faultyConn{Conn: conn, lane: l, lostAnswers: map[int32]bool{}}, nil
+}
+
+type faultyConn struct {
+	net.Conn
+	lane        *lane
+	sent        []byte
+	received    []byte
+	ready       bytes.Buffer
+	lostAnswers map[int32]bool
+}
+
+// command is the name of the command of an OP_MSG, "" for anything else.
+func command(msg []byte) string {
+	if len(msg) < 21 || binary.LittleEndian.Uint32(msg[12:]) != 2013 {
+		return ""
+	}
+	for at := 20; at < len(msg); {
+		kind := msg[at]
+		at++
+		if at+4 > len(msg) {
+			return ""
+		}
+		size := int(binary.LittleEndian.Uint32(msg[at:]))
+		if kind == 0 {
+			body := bson.Raw(msg[at : at+size])
+			elements, err := body.Elements()
+			if err != nil || len(elements) == 0 {
+				return ""
+			}
+			return elements[0].Key()
+		}
+		at += size
+	}
+	return ""
+}
+
+// lostReply is an OP_MSG that answers the request with an error.
+func lostReply(responseTo int32) []byte {
+	body, _ := bson.Marshal(bson.D{{Key: "ok", Value: 0.0}, {Key: "errmsg", Value: "the call or its answer was lost"}, {Key: "code", Value: int32(1)}})
+	msg := make([]byte, 21, 21+len(body))
+	binary.LittleEndian.PutUint32(msg[0:], uint32(21+len(body)))
+	binary.LittleEndian.PutUint32(msg[8:], uint32(responseTo))
+	binary.LittleEndian.PutUint32(msg[12:], 2013)
+	return append(msg, body...)
+}
+
+func (c *faultyConn) Write(p []byte) (int, error) {
+	c.sent = append(c.sent, p...)
+	for len(c.sent) >= 4 {
+		size := int(binary.LittleEndian.Uint32(c.sent))
+		if len(c.sent) < size {
+			break
+		}
+		msg := c.sent[:size:size]
+		c.sent = c.sent[size:]
+		id := int32(binary.LittleEndian.Uint32(msg[4:]))
+		if faultable[command(msg)] {
+			if c.lane.pick(12) == 0 {
+				c.lane.lost.Add(1)
+				c.ready.Write(lostReply(id))
+				continue
+			}
+			if c.lane.pick(12) == 0 {
+				c.lostAnswers[id] = true
+			}
+		}
+		if _, err := c.Conn.Write(msg); err != nil {
+			return 0, err
+		}
+	}
+	return len(p), nil
+}
+
+func (c *faultyConn) Read(p []byte) (int, error) {
+	for c.ready.Len() == 0 {
+		buf := make([]byte, 64*1024)
+		n, err := c.Conn.Read(buf)
+		c.received = append(c.received, buf[:n]...)
+		for len(c.received) >= 16 {
+			size := int(binary.LittleEndian.Uint32(c.received))
+			if len(c.received) < size {
+				break
+			}
+			msg := c.received[:size:size]
+			c.received = c.received[size:]
+			if to := int32(binary.LittleEndian.Uint32(msg[8:])); c.lostAnswers[to] {
+				delete(c.lostAnswers, to)
+				c.lane.lost.Add(1)
+				msg = lostReply(to)
+			}
+			c.ready.Write(msg)
+		}
+		if err != nil && c.ready.Len() == 0 {
+			return 0, err
+		}
+	}
+	return c.ready.Read(p)
+}
+
+var (
+	failurePool = []string{"Amboss", "Bohrer", "Cutter", "Dreher", "Eisen"}
+	failureIDs  = []string{"a", "b", "c"}
+)
+
+type planned struct {
+	n     int64
+	again bool
+	name  string
+}
+
+func failureRow(id, name string) map[string]any {
+	return map[string]any{"id": id, "slug": id, "name": name, "city": "Olda", "district": "ML", "branchCodes": []any{"25"},
+		"branchTitles": []any{"Lager"}, "description": "Lohnfertigung", "lat": 51, "lng": 7, "listedOn": "2026-01-01"}
+}
+
+// randomFailures is one plan of parallel writes whose calls are lost by chance, each repeated until it passes.
+func randomFailures(db *mongo.Database, lanes []*mongo.Database, faults []*lane, seed uint64) error {
+	ctx := context.Background()
+	if _, err := Companies.Rows(db).DeleteMany(ctx, bson.D{}); err != nil {
+		return err
+	}
+	words := esdm.VocabularyOf(db, Companies)
+	if _, err := words.DeleteMany(ctx, bson.D{{Key: "_id", Value: bson.D{{Key: "$type", Value: "string"}}}}); err != nil {
+		return err
+	}
+	version := bson.D{{Key: "$inc", Value: bson.D{{Key: "version", Value: int64(1)}}}}
+	if _, err := words.UpdateOne(ctx, bson.D{{Key: "_id", Value: int32(0)}}, version, options.UpdateOne().SetUpsert(true)); err != nil {
+		return err
+	}
+	state := drawn(seed)
+	var n int64
+	plans := make([][]planned, len(failureIDs))
+	for l := range failureIDs {
+		for i := range 5 {
+			n++
+			again := i == 0 || lose(&state, 4) == 0
+			first := failurePool[lose(&state, 5)]
+			plans[l] = append(plans[l], planned{n, again, first + " " + failurePool[lose(&state, 5)]})
+		}
+	}
+	errs := make(chan error, len(failureIDs))
+	for l, id := range failureIDs {
+		faults[l].state = drawn(seed*3 + uint64(l))
+		go func() {
+			for _, write := range plans[l] {
+				var event esdm.StoredEvent
+				if write.again {
+					event = listed(write.n, failureRow(id, write.name))
+				} else {
+					data := esdm.Text(map[string]any{"id": id, "name": write.name})
+					event = esdm.StoredEvent{ID: fmt.Sprint(write.n), Type: "directory.company.renamed", Data: []byte(`{"payload":` + data + `}`)}
+				}
+				tries := 0
+				for ProjectCompanies(ctx, lanes[l], event) != nil {
+					if tries++; tries > 1000 {
+						errs <- fmt.Errorf("write %d of %s failed 1000 times", write.n, id)
+						return
+					}
+				}
+			}
+			errs <- nil
+		}()
+	}
+	var failed []error
+	for range failureIDs {
+		failed = append(failed, <-errs)
+	}
+	if err := errors.Join(failed...); err != nil {
+		return err
+	}
+	rows, err := Companies.Rows(db).Find(ctx, bson.D{})
+	if err != nil {
+		return err
+	}
+	var docs []bson.D
+	if err := rows.All(ctx, &docs); err != nil {
+		return err
+	}
+	names := map[string]string{}
+	for _, doc := range docs {
+		row := esdm.FromBSON(doc).(*esdm.Object)
+		names[fmt.Sprint(row.At("id"))] = fmt.Sprint(row.At("name"))
+	}
+	for l, id := range failureIDs {
+		if last := plans[l][4].name; len(docs) != 3 || names[id] != last {
+			return fmt.Errorf("%d rows, %s is %q, not %q", len(docs), id, names[id], last)
+		}
+	}
+	held, known, err := heldAndKnown(ctx, db, docs)
+	if err != nil {
+		return err
+	}
+	if !slices.Equal(held, known) {
+		return fmt.Errorf("the vocabulary %v is not the words of the rows %v", known, held)
+	}
+	for _, q := range failurePool {
+		answer, refused := QueryFindCompanies(ctx, db, "q="+q)
+		if refused != nil {
+			return errors.New(refused.Message)
+		}
+		var ids, want []string
+		for _, item := range answer.At("items").([]any) {
+			ids = append(ids, fmt.Sprint(item.(*esdm.Object).At("id")))
+		}
+		sort.Strings(ids)
+		for _, id := range failureIDs {
+			if strings.Contains(names[id], q) {
+				want = append(want, id)
+			}
+		}
+		if !slices.Equal(ids, want) {
+			return fmt.Errorf("%s finds %v, not %v", q, ids, want)
+		}
+	}
+	return nil
+}
+
+// heldAndKnown are the words the rows hold and the words of the vocabulary, each sorted.
+func heldAndKnown(ctx context.Context, db *mongo.Database, docs []bson.D) ([]string, []string, error) {
+	var held []string
+	for word := range wordsIn(docs, []string{"_words", "_second"}, []string{"name", "branchTitles", "city", "description"}) {
+		held = append(held, word)
+	}
+	cursor, err := esdm.VocabularyOf(db, Companies).Find(ctx, bson.D{})
+	if err != nil {
+		return nil, nil, err
+	}
+	var entries []bson.D
+	if err := cursor.All(ctx, &entries); err != nil {
+		return nil, nil, err
+	}
+	var known []string
+	for _, entry := range entries {
+		if word, ok := esdm.Field(entry, "_id").(string); ok {
+			known = append(known, word)
+		}
+	}
+	sort.Strings(held)
+	sort.Strings(known)
+	return held, known, nil
+}
+
+func TestVocabularyHoldsUnderRandomFailures(t *testing.T) {
+	if os.Getenv("ESDM_FULL") == "" {
+		t.Skip("full tier: ESDM_FULL=1")
+	}
+	db := freshDB(t, connected(t, options.Client()))
+	var lanes []*mongo.Database
+	var faults []*lane
+	for range failureIDs {
+		l := &lane{}
+		client := connected(t, options.Client().SetDialer(l))
+		lanes, faults = append(lanes, client.Database(db.Name())), append(faults, l)
+	}
+	seeds := make([]uint64, 0, 400)
+	if one := os.Getenv("ESDM_TEST_SEED"); one != "" {
+		seed, err := strconv.ParseUint(one, 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seeds = append(seeds, seed)
+	} else {
+		for seed := uint64(1); seed <= 400; seed++ {
+			seeds = append(seeds, seed)
+		}
+	}
+	var broken []string
+	for _, seed := range seeds {
+		if err := randomFailures(db, lanes, faults, seed); err != nil {
+			broken = append(broken, fmt.Sprintf("seed %d: %v", seed, err))
+		}
+	}
+	var lost int64
+	for _, l := range faults {
+		lost += l.lost.Load()
+	}
+	if len(broken) > 0 {
+		t.Fatalf("run one with ESDM_TEST_SEED:\n%s", strings.Join(broken, "\n"))
+	}
+	if lost == 0 {
+		t.Fatal("no call was lost")
+	}
+	t.Logf("%d seeds, %d calls or answers lost", len(seeds), lost)
+}

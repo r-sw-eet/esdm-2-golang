@@ -1,0 +1,118 @@
+package feel
+
+import (
+	"encoding/json"
+	"reflect"
+	"slices"
+)
+
+func isDigit(c rune) bool { return c >= '0' && c <= '9' }
+
+// object is a JSON object of the app in the order of its keys.
+type object interface {
+	Keys() []string
+	At(key string) any
+}
+
+// Val is a value of the app as FEEL sees it: a field that is not set is null, and every number is binary64.
+func Val(v any) Value {
+	switch x := v.(type) {
+	case nil:
+		return nil
+	case *string:
+		if x == nil {
+			return nil
+		}
+		return *x
+	case *bool:
+		if x == nil {
+			return nil
+		}
+		return *x
+	case *json.Number:
+		if x == nil {
+			return nil
+		}
+		return Val(*x)
+	case *any:
+		if x == nil {
+			return nil
+		}
+		return Val(*x)
+	case json.Number:
+		f, err := x.Float64()
+		if err != nil {
+			return nil
+		}
+		return f
+	case int64:
+		return float64(x)
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = Val(item)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for key, item := range x {
+			out[key] = Val(item)
+		}
+		return out
+	case object:
+		if rv := reflect.ValueOf(x); rv.Kind() == reflect.Pointer && rv.IsNil() {
+			return nil
+		}
+		out := map[string]any{}
+		for _, key := range x.Keys() {
+			out[key] = Val(x.At(key))
+		}
+		return out
+	}
+	return v
+}
+
+// Status is the position of a state machine: null before the first event.
+func Status(s string) Value {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+// Cond is `if c then a else b`; only the branch it takes runs.
+func Cond(c Value, a, b func() Value) Value {
+	if Truthy(c) {
+		return a()
+	}
+	return b()
+}
+
+// Context is a context literal `{a: 1}` from its keys and values.
+func Context(pairs ...any) Value {
+	out := make(map[string]any, len(pairs)/2)
+	for i := 0; i+1 < len(pairs); i += 2 {
+		out[pairs[i].(string)] = pairs[i+1]
+	}
+	return out
+}
+
+// Invariant is a rule over the state S of an aggregate (0002).
+type Invariant[S any] struct {
+	Name  string
+	Holds func(state S) bool
+}
+
+// Broken is the first invariant the state after a command breaks; an allowed one only when it was broken before too.
+func Broken[S any](invariants []Invariant[S], before, after S, allowed ...string) (string, bool) {
+	for _, invariant := range invariants {
+		if invariant.Holds(after) {
+			continue
+		}
+		if slices.Contains(allowed, invariant.Name) && !invariant.Holds(before) {
+			continue
+		}
+		return invariant.Name, true
+	}
+	return "", false
+}

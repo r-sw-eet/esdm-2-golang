@@ -1,0 +1,376 @@
+package esdm
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"sync"
+	"sync/atomic"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+)
+
+const (
+	// versionID is the version document of a vocabulary; a word is a string, so it can never be taken for one.
+	versionID = int32(0)
+	// wordsPerWrite are the words one write of a vocabulary adds, wordsPerDrop those it drops side by side.
+	wordsPerWrite = 1000
+	wordsPerDrop  = 16
+)
+
+// vocabularyState is what this process remembers of one vocabulary between a row write and its settled words.
+type vocabularyState struct {
+	// open is per row whose write is not settled yet the words it gave up. A failed attempt leaves its entry.
+	open map[string]map[string]bool
+	// changed tells that the word set changed, or may have, since the version last moved.
+	changed bool
+	// settled tells that this process made the vocabulary equal to the rows once.
+	settled bool
+	settle  sync.Mutex
+}
+
+var vocabularies = struct {
+	sync.Mutex
+	states map[string]*vocabularyState
+	// copies are the stored words per vocabulary, kept while its version stays.
+	copies map[string]wordsCopy
+}{states: map[string]*vocabularyState{}, copies: map[string]wordsCopy{}}
+
+type wordsCopy struct {
+	version int64
+	words   map[string]bool
+}
+
+// vocabularyReads counts the reads of a whole vocabulary; vocabularyFault, when set, fails a write of words. Both are
+// for the tests.
+var (
+	vocabularyReads atomic.Int64
+	vocabularyFault func() error
+)
+
+func stateOf(vocabulary *mongo.Collection) *vocabularyState {
+	vocabularies.Lock()
+	defer vocabularies.Unlock()
+	name := vocabulary.Database().Name() + "." + vocabulary.Name()
+	state := vocabularies.states[name]
+	if state == nil {
+		state = &vocabularyState{open: map[string]map[string]bool{}}
+		vocabularies.states[name] = state
+	}
+	return state
+}
+
+func withState[T any](vocabulary *mongo.Collection, f func(*vocabularyState) T) T {
+	state := stateOf(vocabulary)
+	vocabularies.Lock()
+	defer vocabularies.Unlock()
+	return f(state)
+}
+
+// VocabularyOf is `<collection>_vocabulary`: one document per word the rows hold, beside the version document.
+func VocabularyOf(db *mongo.Database, model *ReadModel) *mongo.Collection {
+	return db.Collection(model.Collection + "_vocabulary")
+}
+
+// heldWords are the words of a stored row, first and second spellings alike.
+func heldWords(doc bson.D) map[string]bool {
+	out := map[string]bool{}
+	if doc == nil {
+		return out
+	}
+	row, _ := FromBSON(doc).(*Object)
+	for _, part := range []string{"_words", "_second"} {
+		lists, _ := row.At(part).(*Object)
+		if lists == nil {
+			continue
+		}
+		for _, field := range lists.Keys() {
+			for _, word := range textsOfValue(lists.At(field)) {
+				out[word] = true
+			}
+		}
+	}
+	return out
+}
+
+// announce moves the version after a change of the word set, so every reader drops its copy.
+func announce(ctx context.Context, vocabulary *mongo.Collection) error {
+	if !withState(vocabulary, func(s *vocabularyState) bool { changed := s.changed; s.changed = false; return changed }) {
+		return nil
+	}
+	call, cancel := Answered(ctx)
+	defer cancel()
+	moved := bson.D{{Key: "$inc", Value: bson.D{{Key: "version", Value: int64(1)}}}, {Key: "$unset", Value: bson.D{{Key: "unannounced", Value: ""}}}}
+	_, err := vocabulary.UpdateOne(call, bson.D{{Key: "_id", Value: versionID}}, moved, options.UpdateOne().SetUpsert(true))
+	if err != nil {
+		withState(vocabulary, func(s *vocabularyState) bool { s.changed = true; return true })
+	}
+	return err
+}
+
+// addWords is called by the lane that just wrote the row holding the words; it also clears the mark of a drop in
+// flight, which then finds its mark gone and keeps the word.
+func addWords(ctx context.Context, vocabulary *mongo.Collection, words []string) error {
+	if vocabularyFault != nil {
+		if err := vocabularyFault(); err != nil {
+			return err
+		}
+	}
+	for start := 0; start < len(words); start += wordsPerWrite {
+		// A worker that dies before it announces leaves this mark for the next start.
+		updates := []mongo.WriteModel{mongo.NewUpdateOneModel().SetFilter(bson.D{{Key: "_id", Value: versionID}}).
+			SetUpdate(bson.D{{Key: "$set", Value: bson.D{{Key: "unannounced", Value: true}}}}).SetUpsert(true)}
+		for _, word := range words[start:min(start+wordsPerWrite, len(words))] {
+			updates = append(updates, mongo.NewUpdateOneModel().SetFilter(bson.D{{Key: "_id", Value: word}}).
+				SetUpdate(bson.D{{Key: "$unset", Value: bson.D{{Key: "leaving", Value: ""}}}}).SetUpsert(true))
+		}
+		call, cancel := Answered(ctx)
+		result, err := vocabulary.BulkWrite(call, updates, options.BulkWrite().SetOrdered(false))
+		cancel()
+		// An answer that never came may have added words all the same.
+		if err != nil || result.UpsertedCount > 0 {
+			withState(vocabulary, func(s *vocabularyState) bool { s.changed = true; return true })
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// dropWord drops a word no row holds any more. A row that takes the word in between clears the mark and keeps it.
+func dropWord(ctx context.Context, rows, vocabulary *mongo.Collection, paths []string, word string) error {
+	held := func() (bool, error) {
+		holders := bson.A{}
+		for _, path := range paths {
+			holders = append(holders, bson.D{{Key: path, Value: word}})
+		}
+		doc, err := one(ctx, rows, bson.D{{Key: "$or", Value: holders}}, bson.D{{Key: "_id", Value: 1}})
+		return doc != nil, err
+	}
+	if found, err := held(); found || err != nil {
+		return err
+	}
+	random := make([]byte, 16)
+	_, _ = rand.Read(random)
+	mark := hex.EncodeToString(random)
+	call, cancel := Answered(ctx)
+	marked, err := vocabulary.UpdateOne(call, bson.D{{Key: "_id", Value: word}}, bson.D{{Key: "$set", Value: bson.D{{Key: "leaving", Value: mark}}}})
+	cancel()
+	if err != nil {
+		return err
+	}
+	if marked.MatchedCount == 0 {
+		return nil
+	}
+	if found, err := held(); found || err != nil {
+		return err
+	}
+	call, cancel = Answered(ctx)
+	dropped, err := vocabulary.DeleteOne(call, bson.D{{Key: "_id", Value: word}, {Key: "leaving", Value: mark}})
+	cancel()
+	if err != nil || dropped.DeletedCount != 0 {
+		withState(vocabulary, func(s *vocabularyState) bool { s.changed = true; return true })
+	}
+	return err
+}
+
+// dropWords runs every drop to its end before a failure is told, so a retry never meets one still in flight.
+func dropWords(ctx context.Context, rows, vocabulary *mongo.Collection, spec *SearchSpec, words []string) error {
+	paths := spec.WordPaths()
+	var failed []error
+	for start := 0; start < len(words); start += wordsPerDrop {
+		part := words[start:min(start+wordsPerDrop, len(words))]
+		errs := make([]error, len(part))
+		var all sync.WaitGroup
+		for i, word := range part {
+			all.Add(1)
+			go func() {
+				defer all.Done()
+				errs[i] = dropWord(ctx, rows, vocabulary, paths, word)
+			}()
+		}
+		all.Wait()
+		failed = append(failed, errs...)
+	}
+	return errors.Join(failed...)
+}
+
+// writeWords is M14 `write_words`: one write of a row of a search index. The vocabulary gains and loses words by what
+// the row holds after the write, so a write that the position guard refused adds nothing.
+func writeWords(ctx context.Context, db *mongo.Database, d *Derived, key any, write func() error) error {
+	rows, vocabulary := d.Model.Rows(db), VocabularyOf(db, d.Model)
+	if err := settleWords(ctx, db, d); err != nil {
+		return err
+	}
+	name := keyText(FromBSON(key))
+	stored := func() (map[string]bool, error) {
+		doc, err := one(ctx, rows, bson.D{{Key: "_id", Value: key}}, bson.D{{Key: "_words", Value: 1}, {Key: "_second", Value: 1}})
+		return heldWords(doc), err
+	}
+	old, err := stored()
+	if err != nil {
+		return err
+	}
+	// An entry still open is a failed attempt: its write may have landed, so every word settles again.
+	type opened struct {
+		retried bool
+		lost    map[string]bool
+	}
+	o := withState(vocabulary, func(s *vocabularyState) opened {
+		_, retried := s.open[name]
+		lost := s.open[name]
+		if lost == nil {
+			lost = map[string]bool{}
+			s.open[name] = lost
+		}
+		for word := range old {
+			lost[word] = true
+		}
+		copied := map[string]bool{}
+		for word := range lost {
+			copied[word] = true
+		}
+		return opened{retried, copied}
+	})
+	if err := write(); err != nil {
+		return err
+	}
+	now, err := stored()
+	if err != nil {
+		return err
+	}
+	var added []string
+	for word := range now {
+		if o.retried || !old[word] {
+			added = append(added, word)
+		}
+	}
+	if err := addWords(ctx, vocabulary, added); err != nil {
+		return err
+	}
+	var gone []string
+	for word := range o.lost {
+		if !now[word] {
+			gone = append(gone, word)
+		}
+	}
+	if err := dropWords(ctx, rows, vocabulary, d.Search, gone); err != nil {
+		return err
+	}
+	withState(vocabulary, func(s *vocabularyState) bool { delete(s.open, name); return true })
+	return announce(ctx, vocabulary)
+}
+
+// settleWords makes the vocabulary equal to the words the rows hold, once in each process before its first write of
+// the rows: a worker that ended between a row write and its words left them out.
+func settleWords(ctx context.Context, db *mongo.Database, d *Derived) error {
+	state := stateOf(VocabularyOf(db, d.Model))
+	if withState(VocabularyOf(db, d.Model), func(s *vocabularyState) bool { return s.settled }) {
+		return nil
+	}
+	state.settle.Lock()
+	defer state.settle.Unlock()
+	if withState(VocabularyOf(db, d.Model), func(s *vocabularyState) bool { return s.settled }) {
+		return nil
+	}
+	if err := ReconcileWords(ctx, db, d); err != nil {
+		return err
+	}
+	withState(VocabularyOf(db, d.Model), func(s *vocabularyState) bool { s.settled = true; return true })
+	return nil
+}
+
+// ReconcileWords makes the vocabulary equal to the words the rows hold.
+func ReconcileWords(ctx context.Context, db *mongo.Database, d *Derived) error {
+	rows, vocabulary := d.Model.Rows(db), VocabularyOf(db, d.Model)
+	held, err := Texts(ctx, rows, d.Search.WordPaths()...)
+	if err != nil {
+		return err
+	}
+	known, err := knownWords(ctx, vocabulary)
+	if err != nil {
+		return err
+	}
+	var missing, stale []string
+	for word := range held {
+		if !known[word] {
+			missing = append(missing, word)
+		}
+	}
+	for word := range known {
+		if !held[word] {
+			stale = append(stale, word)
+		}
+	}
+	if err := addWords(ctx, vocabulary, missing); err != nil {
+		return err
+	}
+	if err := dropWords(ctx, rows, vocabulary, d.Search, stale); err != nil {
+		return err
+	}
+	version, err := one(ctx, vocabulary, bson.D{{Key: "_id", Value: versionID}}, nil)
+	if err != nil {
+		return err
+	}
+	if marked, _ := Field(version, "unannounced").(bool); marked {
+		withState(vocabulary, func(s *vocabularyState) bool { s.changed = true; return true })
+	}
+	return announce(ctx, vocabulary)
+}
+
+// knownWords are the words of a vocabulary; each answer of the cursor has its own time, since all the words may take
+// longer than one read.
+func knownWords(ctx context.Context, vocabulary *mongo.Collection) (map[string]bool, error) {
+	vocabularyReads.Add(1)
+	call, cancel := Answered(ctx)
+	cursor, err := vocabulary.Find(call, bson.D{{Key: "_id", Value: bson.D{{Key: "$type", Value: "string"}}}}, options.Find().SetProjection(bson.D{{Key: "_id", Value: 1}}))
+	cancel()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = cursor.Close(context.Background()) }()
+	known := map[string]bool{}
+	for {
+		call, cancel := Answered(ctx)
+		more := cursor.Next(call)
+		cancel()
+		if !more {
+			break
+		}
+		if word, ok := cursor.Current.Lookup("_id").StringValueOK(); ok {
+			known[word] = true
+		}
+	}
+	return known, cursor.Err()
+}
+
+// storedWords is every stored word. The version is read before the words, so a copy is never kept too long.
+func storedWords(ctx context.Context, db *mongo.Database, model *ReadModel) (map[string]bool, error) {
+	vocabulary := VocabularyOf(db, model)
+	storeCalls.Add(1)
+	doc, err := one(ctx, vocabulary, bson.D{{Key: "_id", Value: versionID}}, nil)
+	if err != nil {
+		return nil, err
+	}
+	version, _ := Integer(Field(doc, "version"))
+	name := vocabulary.Database().Name() + "." + vocabulary.Name()
+	vocabularies.Lock()
+	copied, ok := vocabularies.copies[name]
+	vocabularies.Unlock()
+	if ok && copied.version == version {
+		return copied.words, nil
+	}
+	storeCalls.Add(1)
+	words, err := knownWords(ctx, vocabulary)
+	if err != nil {
+		return nil, err
+	}
+	vocabularies.Lock()
+	vocabularies.copies[name] = wordsCopy{version: version, words: words}
+	vocabularies.Unlock()
+	return words, nil
+}
