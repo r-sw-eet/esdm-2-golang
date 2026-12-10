@@ -73,6 +73,12 @@ scripts/stores.sh down
 The live tests share one set of stores, so `go test -p 1 ./...` runs one package at a time.
 `reference/todo` is the hand-written app that the generated todo app must equal byte for byte.
 
+## Roadmap
+
+- [ ] **Event-sourcing and CQRS framework.** The generated app uses no such framework yet: its runtime is plain
+  code over a thin store. A mature Go framework or package will be adopted once one is found worthy, which
+  means it can meet the family blueprint on both targets. Until then, existing frameworks serve as inspiration. ArchitectureKit, which also exists for this language, is one such source.
+
 ## License
 
 [MIT](LICENSE) © 2026 Ralf Süss
