@@ -935,12 +935,16 @@ func (s *Store) Append(ctx context.Context, subject string, events []Written, pr
 	if preconditions == nil {
 		preconditions = []Precondition{}
 	}
-	var cause any
-	if causation != nil {
+	// No correlation or causation is stored as null, never as an empty text: the hash chain hashes the column.
+	var correlation, cause any
+	if correlationID != "" {
+		correlation = correlationID
+	}
+	if causation != nil && *causation != "" {
 		cause = *causation
 	}
 	item, err := json.Marshal(NewObject("preconditions", preconditions, "events", rows, "subject", subject, "source", s.source,
-		"correlation", correlationID, "causation", cause, "origin", s.origin))
+		"correlation", correlation, "causation", cause, "origin", s.origin))
 	if err != nil {
 		return err
 	}
