@@ -9,7 +9,7 @@ import (
 
 // Version is the version of the generator; Blueprint the family blueprint it implements.
 const (
-	Version   = "0.3.0"
+	Version   = "0.3.1"
 	Blueprint = "0.3.0"
 )
 
