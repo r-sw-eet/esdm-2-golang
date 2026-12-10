@@ -500,6 +500,11 @@ func TestNullCorrelationIsNone(t *testing.T) {
 	if err != nil || strings.Contains(string(events[0].Data), "null") || strings.Contains(string(events[0].Data), "correlationid") {
 		t.Fatal(events, err)
 	}
+	if err := store.Append(context.Background(), "/row/2", []Written{{Type: "test.row.a", Payload: NewObject()}}, nil, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	sql(t, store, `DO $$ BEGIN IF EXISTS (SELECT 1 FROM eventstore WHERE correlation_id = '' OR causation_id = '') THEN
+		RAISE EXCEPTION 'an empty text was stored instead of null'; END IF; END $$`)
 }
 
 // A feed wakes on the notification of an append in another process, long before its poll.
