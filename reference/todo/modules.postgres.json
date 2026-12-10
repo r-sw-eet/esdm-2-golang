@@ -1,7 +1,7 @@
 {
   "format": "esdm-extensions.io/modules/v1",
   "generator": "esdm-2-golang",
-  "generatorVersion": "0.3.0",
+  "generatorVersion": "0.3.1",
   "blueprint": "0.3.0",
   "target": "golang-postgres",
   "language": "go",

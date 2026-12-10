@@ -9,7 +9,7 @@ in [esdm-extensions](https://github.com/r-sw-eet/esdm-extensions).
 
 Implements blueprint 0.3 ([esdm-extensions/blueprint](https://github.com/r-sw-eet/esdm-extensions/blob/main/blueprint/BLUEPRINT.md)).
 
-Version: v0.3.0
+Version: v0.3.1
 
 ## The ESDM generator family
 
