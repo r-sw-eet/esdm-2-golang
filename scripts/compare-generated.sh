@@ -18,7 +18,7 @@ cat >"$shims/go" <<SHIM
 #!/usr/bin/env bash
 if [ "\$#" -eq 6 ] && [ "\$1" = build ] && [ "\$2" = -tags ] && [ "\$4" = -o ] && [ "\$6" = . ]; then
     case "\$3" in
-        "") app="$root/examples/todo/generated/golang" ;;
+        "") app="$root/examples/todo/generated/golang-esdb" ;;
         postgres) app="$root/examples/todo/generated/golang-postgres" ;;
         *) exec "$real_go" "\$@" ;;
     esac

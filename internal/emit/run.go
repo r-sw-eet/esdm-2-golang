@@ -23,7 +23,7 @@ type Target struct {
 // Targets are every target of the generator.
 var Targets = []Target{
 	{
-		Name: "golang-eventsourcingdb", Slug: "golang", Store: "eventsourcingdb", EventStore: "eventsourcingdb",
+		Name: "golang-eventsourcingdb", Slug: "golang-esdb", Store: "eventsourcingdb", EventStore: "eventsourcingdb",
 		Description: "Go app: net/http, EventSourcingDB event store (own v2 client), MongoDB read models",
 	},
 	{

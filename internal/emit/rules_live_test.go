@@ -55,7 +55,7 @@ func liveTargets(t *testing.T) []liveTarget {
 	database := fmt.Sprintf("rules_%d_%d", os.Getpid(), time.Now().UnixNano()%1_000_000_000)
 	psql(t, "app", "CREATE DATABASE "+database)
 	return []liveTarget{
-		{name: "golang-eventsourcingdb", slug: "golang", env: []string{"ESDB_URL=" + esdbURL, "ESDB_API_TOKEN=" + token},
+		{name: "golang-eventsourcingdb", slug: "golang-esdb", env: []string{"ESDB_URL=" + esdbURL, "ESDB_API_TOKEN=" + token},
 			stored: func(t *testing.T, subject string) []storedEvent { return esdbStored(t, esdbURL, token, subject) }},
 		{name: "golang-postgres", slug: "golang-postgres", env: []string{"DATABASE_URL=" + admin[:strings.LastIndex(admin, "/")+1] + database},
 			stored: func(t *testing.T, subject string) []storedEvent { return pgStored(t, database, subject) }},

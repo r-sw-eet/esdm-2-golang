@@ -9,8 +9,8 @@ import (
 
 // Version is the version of the generator; Blueprint the family blueprint it implements.
 const (
-	Version   = "0.3.1"
-	Blueprint = "0.3.0"
+	Version   = "0.3.2"
+	Blueprint = "0.3.1"
 )
 
 // module is one module of 1001: its files and its functions, by the neutral name and the Go symbol.
@@ -115,7 +115,7 @@ func (a *app) modules() (string, error) {
 		"generator", "esdm-2-golang",
 		"generatorVersion", Version,
 		"blueprint", Blueprint,
-		"target", a.target.Name,
+		"target", a.target.Slug,
 		"language", "go",
 		"eventStore", a.target.EventStore,
 		"readStore", "mongodb",

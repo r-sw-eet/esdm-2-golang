@@ -26,7 +26,7 @@ import (
 type target struct{ name, slug, store string }
 
 var (
-	esdbTarget = target{"golang-eventsourcingdb", "golang", "eventsourcingdb"}
+	esdbTarget = target{"golang-eventsourcingdb", "golang-esdb", "eventsourcingdb"}
 	pgTarget   = target{"golang-postgres", "golang-postgres", "postgres"}
 	bothStores = []target{esdbTarget, pgTarget}
 )

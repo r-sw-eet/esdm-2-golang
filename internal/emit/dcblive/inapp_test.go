@@ -98,7 +98,7 @@ func generated(t *testing.T, name, store string) string {
 	if code := emit.Main([]string{"generate", dir, "--target", targets[store]}, &out, &out); code != 0 {
 		t.Fatalf("generate %s: %s", name, out.String())
 	}
-	return filepath.Join(dir, "generated", map[string]string{"eventsourcingdb": "golang", "postgres": "golang-postgres"}[store])
+	return filepath.Join(dir, "generated", map[string]string{"eventsourcingdb": "golang-esdb", "postgres": "golang-postgres"}[store])
 }
 
 // binaries is the folder of the test binaries of one run.

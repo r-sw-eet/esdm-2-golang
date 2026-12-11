@@ -29,7 +29,7 @@ func generate(t *testing.T, appDir, target string, flags ...string) ran {
 	var out, errs bytes.Buffer
 	args := append([]string{"generate", appDir, "--target", target}, flags...)
 	code := emit.Main(args, &out, &errs)
-	slug := "golang"
+	slug := "golang-esdb"
 	if target == "golang-postgres" {
 		slug = target
 	}
@@ -168,7 +168,7 @@ func TestTargets(t *testing.T) {
 	if code := emit.Main([]string{"targets", "--json"}, &out, &errs); code != 0 {
 		t.Fatalf("exit %d: %s", code, errs.String())
 	}
-	want := `[{"name":"golang-eventsourcingdb","description":"Go app: net/http, EventSourcingDB event store (own v2 client), MongoDB read models","slug":"golang"},` +
+	want := `[{"name":"golang-eventsourcingdb","description":"Go app: net/http, EventSourcingDB event store (own v2 client), MongoDB read models","slug":"golang-esdb"},` +
 		`{"name":"golang-postgres","description":"Go app: net/http, PostgreSQL event store (eventstore table via pgx), MongoDB read models","slug":"golang-postgres"}]`
 	if strings.TrimSpace(out.String()) != want {
 		t.Errorf("got %s", out.String())

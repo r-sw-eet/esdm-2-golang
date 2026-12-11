@@ -163,7 +163,7 @@ func TestCheckpointWaitsUntilItSettles(t *testing.T) {
 		}
 		return []Record{{Kind: Checkpoint, Name: "list", Endpoint: "GET tasks/list-tasks", Status: pure.Number(reply.Status), Body: reply.Body}}, nil
 	}
-	records, settled, err := converge(read, NewOptions("", "", "golang"))
+	records, settled, err := converge(read, NewOptions("", "", "golang-esdb"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +230,7 @@ func TestMissingGoldenFileFails(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write(filepath.Join(conformance, "scenarios", "some.yaml"), "app: some\nmodel: none\ntargets: [golang]\nsteps: []\ncheckpoints: []\n")
+	write(filepath.Join(conformance, "scenarios", "some.yaml"), "app: some\nmodel: none\ntargets: [golang-esdb]\nsteps: []\ncheckpoints: []\n")
 	write(filepath.Join(conformance, "registry.yaml"), "divergences: []\n")
 	binary := filepath.Join(dir, "esdm-conformance")
 	build := exec.Command("go", "build", "-o", binary, "./cmd/esdm-conformance")

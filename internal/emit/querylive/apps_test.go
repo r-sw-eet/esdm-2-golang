@@ -77,7 +77,7 @@ func readGenerated(t *testing.T, cacheKey, example string, edits ...[2]string) s
 	if code := emit.Main([]string{"generate", filepath.Join(dir, "app"), "--target", "golang-eventsourcingdb"}, &out, &out); code != 0 {
 		t.Fatalf("generate %s: %s", example, out.String())
 	}
-	generated := filepath.Join(dir, "app", "generated", "golang")
+	generated := filepath.Join(dir, "app", "generated", "golang-esdb")
 	readBuilt.Store(cacheKey, generated)
 	return generated
 }

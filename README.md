@@ -9,7 +9,7 @@ in [esdm-extensions](https://github.com/r-sw-eet/esdm-extensions).
 
 Implements blueprint 0.3 ([esdm-extensions/blueprint](https://github.com/r-sw-eet/esdm-extensions/blob/main/blueprint/BLUEPRINT.md)).
 
-Version: v0.3.1
+Version: v0.3.2
 
 ## The ESDM generator family
 
@@ -27,7 +27,7 @@ Version: v0.3.1
 
 | Target                   | Slug (output dir)            | Event store                                                  |
 |--------------------------|------------------------------|--------------------------------------------------------------|
-| `golang-eventsourcingdb` | `generated/golang/`          | EventSourcingDB 1.3.0+, through the app's own v2 HTTP client |
+| `golang-eventsourcingdb` | `generated/golang-esdb/`     | EventSourcingDB 1.3.0+, through the app's own v2 HTTP client |
 | `golang-postgres`        | `generated/golang-postgres/` | PostgreSQL 16, one `eventstore` table, through pgx v5        |
 
 Each generated app is a module of its own with only its store's files and driver. The app speaks
@@ -55,7 +55,7 @@ Go 1.27 or newer.
 ```bash
 go run ./cmd/esdmgen generate examples/todo --target golang-eventsourcingdb
 go run ./cmd/esdmgen generate examples/todo --target golang-postgres
-cd examples/todo/generated/golang && docker compose up
+cd examples/todo/generated/golang-esdb && docker compose up
 ```
 
 `generate` runs `esdm lint` first (`scripts/fetch-esdm.sh` puts the tool in `tools/`); `--skip-lint`

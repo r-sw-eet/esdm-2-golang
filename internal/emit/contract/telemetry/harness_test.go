@@ -24,7 +24,7 @@ const (
 var both = []string{esdb, postgres}
 
 // targets are the target, the output folder and the store's name in the telemetry, by store.
-var targets = map[string][3]string{esdb: {"golang-eventsourcingdb", "golang", "eventsourcingdb"}, postgres: {"golang-postgres", "golang-postgres", "postgresql"}}
+var targets = map[string][3]string{esdb: {"golang-eventsourcingdb", "golang-esdb", "eventsourcingdb"}, postgres: {"golang-postgres", "golang-postgres", "postgresql"}}
 
 var repo = filepath.Join("..", "..", "..", "..")
 

@@ -15,7 +15,7 @@ export PATH="$HOME/go/bin:$PATH"
 REPO="$(pwd)"
 BENCH="${ESDM_BENCH:-$REPO/../esdm-bench}"
 EXTENSIONS="${ESDM_EXTENSIONS:-$REPO/../esdm-extensions}"
-TARGETS=(golang golang-postgres)
+TARGETS=(golang-esdb golang-postgres)
 APPS=("$@")
 if [ ${#APPS[@]} -eq 0 ]; then
   for f in "$EXTENSIONS"/conformance/scenarios/*.yaml; do APPS+=("$(basename "$f" .yaml)"); done
