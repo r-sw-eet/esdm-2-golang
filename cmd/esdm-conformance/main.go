@@ -32,7 +32,7 @@ func run(args []string, stderr io.Writer) int {
 	workDir := flags.String("work-dir", filepath.Join(os.TempDir(), "esdm-golang-c4"), "where run folders go")
 	registry := flags.String("registry", "", "a registry file in place of conformance/registry.yaml")
 	port := flags.Int("port", conformance.BasePort, "first host port for the api; scenario N gets port + N")
-	target := flags.String("target", "golang", "the target name of the scenarios' `targets:` and the registry (golang, golang-postgres)")
+	target := flags.String("target", "golang-esdb", "the target name of the scenarios' `targets:` and the registry (golang-esdb, golang-postgres)")
 	keep := flags.Bool("keep", false, "leave the stack running after the run")
 	force := flags.Bool("force", false, "run even when the scenario's `targets:` does not list the target")
 	record := flags.Bool("record", false, "only write the normalized observations to the run folder, do not compare")

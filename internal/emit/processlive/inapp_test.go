@@ -76,7 +76,7 @@ func build(t *testing.T) (string, error) {
 	if code := emit.Main([]string{"generate", app, "--target", "golang-eventsourcingdb"}, &out, &out); code != 0 {
 		t.Fatalf("generate library: %s", out.String())
 	}
-	generated := filepath.Join(app, "generated", "golang")
+	generated := filepath.Join(app, "generated", "golang-esdb")
 	for _, name := range []string{"stage", "export", "steps", "faults", "sends", "repair", "feed"} {
 		text, err := os.ReadFile(filepath.Join("testdata", name+"_test.go.txt"))
 		if err != nil {

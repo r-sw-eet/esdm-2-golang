@@ -33,7 +33,7 @@ func ownModel(t *testing.T, model, hook string) string {
 	if code := emit.Main([]string{"generate", dir, "--target", "golang-eventsourcingdb"}, &out, &out); code != 0 {
 		t.Fatalf("generate: %s", out.String())
 	}
-	app := filepath.Join(dir, "generated", "golang")
+	app := filepath.Join(dir, "generated", "golang-esdb")
 	if hook != "" {
 		if err := os.WriteFile(filepath.Join(app, "esdm", "zz_hook.go"), []byte(hook), 0o644); err != nil {
 			t.Fatal(err)

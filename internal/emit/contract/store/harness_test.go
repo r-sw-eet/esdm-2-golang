@@ -27,7 +27,7 @@ const (
 
 var both = []string{esdb, postgres}
 
-var targets = map[string][2]string{esdb: {"golang-eventsourcingdb", "golang"}, postgres: {"golang-postgres", "golang-postgres"}}
+var targets = map[string][2]string{esdb: {"golang-eventsourcingdb", "golang-esdb"}, postgres: {"golang-postgres", "golang-postgres"}}
 
 var repo = filepath.Join("..", "..", "..", "..")
 

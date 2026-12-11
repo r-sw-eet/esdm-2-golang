@@ -18,7 +18,7 @@ import (
 
 // targets are the two event stores with the target of the generator and its folder.
 var targets = [][3]string{
-	{"eventsourcingdb", "golang-eventsourcingdb", "golang"},
+	{"eventsourcingdb", "golang-eventsourcingdb", "golang-esdb"},
 	{"postgres", "golang-postgres", "golang-postgres"},
 }
 

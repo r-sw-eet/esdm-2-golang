@@ -201,6 +201,49 @@ func TestTargetsJsonHasThreeKeys(t *testing.T) {
 	}
 }
 
+// blueprint-test: R7-19.slug-names-the-store
+func TestSlugNamesTheStore(t *testing.T) {
+	var out, errs bytes.Buffer
+	if code := emit.Main([]string{"targets", "--json"}, &out, &errs); code != 0 {
+		t.Fatalf("exit %d: %s", code, errs.String())
+	}
+	var listed []struct{ Name, Slug string }
+	if err := json.Unmarshal(out.Bytes(), &listed); err != nil {
+		t.Fatalf("%v: %s", err, out.String())
+	}
+	short := map[string]string{"eventsourcingdb": "esdb", "postgresql": "postgres"}
+	seen := map[string]bool{}
+	for _, entry := range listed {
+		found, err := emit.FindTarget(entry.Name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "golang-" + short[found.EventStore]; entry.Slug != want {
+			t.Errorf("%s: slug %q, want %q", entry.Name, entry.Slug, want)
+		}
+		if seen[entry.Slug] {
+			t.Errorf("slug %q is shared", entry.Slug)
+		}
+		seen[entry.Slug] = true
+		app := filepath.Join(t.TempDir(), "todo")
+		if err := os.CopyFS(app, os.DirFS(filepath.Join("..", "..", "..", "..", "examples", "todo"))); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.RemoveAll(filepath.Join(app, "generated"))
+		var said bytes.Buffer
+		if code := emit.Main([]string{"generate", app, "--skip-lint", "--target", entry.Slug}, &said, &said); code != 0 {
+			t.Fatalf("generate --target %s: %s", entry.Slug, said.String())
+		}
+		folders, err := os.ReadDir(filepath.Join(app, "generated"))
+		if err != nil || len(folders) != 1 || folders[0].Name() != entry.Slug {
+			t.Errorf("generate --target %s wrote %v (%v), want generated/%s", entry.Slug, folders, err, entry.Slug)
+		}
+	}
+	if len(seen) != len(bothStores) {
+		t.Errorf("%d slugs", len(seen))
+	}
+}
+
 // blueprint-test: R10-19.files-of-the-last-generation-go
 func TestFilesOfTheLastGenerationGo(t *testing.T) {
 	for _, tg := range bothStores {

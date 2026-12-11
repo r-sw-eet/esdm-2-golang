@@ -35,7 +35,7 @@ func stores(t *testing.T) {
 
 // targets are the two event stores by their name in the tests, with the target of the generator and its folder.
 var targets = map[string][2]string{
-	"eventsourcingdb": {"golang-eventsourcingdb", "golang"},
+	"eventsourcingdb": {"golang-eventsourcingdb", "golang-esdb"},
 	"postgres":        {"golang-postgres", "golang-postgres"},
 }
 

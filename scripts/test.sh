@@ -16,7 +16,7 @@ nice -n 19 go test -p 1 ./...
 for target in golang-eventsourcingdb golang-postgres; do
     go run ./cmd/esdmgen generate examples/todo --target "$target" >/dev/null
 done
-for app in examples/todo/generated/golang examples/todo/generated/golang-postgres; do
+for app in examples/todo/generated/golang-esdb examples/todo/generated/golang-postgres; do
     echo "== $app"
     (cd "$app" && nice -n 19 go build ./... && go vet ./... && test -z "$(gofmt -l .)" && nice -n 19 go test ./...)
 done

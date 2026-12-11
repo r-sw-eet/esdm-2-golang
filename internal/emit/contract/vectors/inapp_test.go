@@ -109,7 +109,7 @@ func generated(t *testing.T, a app) string {
 	if code := emit.Main([]string{"generate", dir, "--target", a.target}, &out, &out); code != 0 {
 		t.Fatalf("generate %s: %s", a.key, out.String())
 	}
-	sub := "golang"
+	sub := "golang-esdb"
 	if a.target == postgres {
 		sub = "golang-postgres"
 	}

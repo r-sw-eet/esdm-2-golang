@@ -105,7 +105,7 @@ func goBinary(t *testing.T, example string) string {
 	}
 	binary := filepath.Join(dir, "app")
 	build := exec.Command("nice", "-n", "19", "go", "build", "-o", binary, ".")
-	build.Dir = filepath.Join(dir, "generated", "golang")
+	build.Dir = filepath.Join(dir, "generated", "golang-esdb")
 	build.Env = append(os.Environ(), "GOFLAGS=-p=4")
 	if text, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build %s: %v\n%s", example, err, text)

@@ -776,7 +776,7 @@ func TestWebhookRepeatIsKnownToTheEventStore(t *testing.T) {
 func storePayment(t *testing.T, a *extLive, target liveTarget, id string) {
 	t.Helper()
 	payload := `{"id":"` + id + `","amount":1,"status":"settled"}`
-	if target.slug == "golang" {
+	if target.slug == "golang-esdb" {
 		body := `{"events":[{"source":"https://esdm-extensions.io/storefront","subject":"/payment/` + id + `","type":"storefront.payment.settled","data":{"payload":` + payload + `}}]}`
 		request, _ := http.NewRequest(http.MethodPost, os.Getenv("ESDM_IT_ESDB_URL")+"/api/v2/data/write-events", strings.NewReader(body))
 		request.Header.Set("Authorization", "Bearer "+os.Getenv("ESDM_IT_ESDB_TOKEN"))
