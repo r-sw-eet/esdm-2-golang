@@ -113,7 +113,7 @@ func TestIndependentReadsRunTogether(t *testing.T) {
 	for _, c := range []struct {
 		query string
 		steps int
-	}{{"q=hammerwerk&districts=ML&branch=25", 3}, {"sort=distance&near=51,7&districts=ML", 2}, {"near=51,7&districts=ML", 2}, {"districts=ML", 1}} {
+	}{{"q=hammerwerk&districts=ML&branch=25", 3}, {"sort=distance&near=51,-13&districts=ML", 2}, {"near=51,-13&districts=ML", 2}, {"districts=ML", 1}} {
 		for range 4 {
 			if _, refused := QueryFindCompanies(ctx, db, c.query); refused != nil {
 				t.Fatal(refused)
