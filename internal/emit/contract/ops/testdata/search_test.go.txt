@@ -65,7 +65,7 @@ func TestPageOfLargeRowsAnswers(t *testing.T) {
 	for _, c := range []struct {
 		query string
 		want  []string
-	}{{"pageSize=50", ids(0, count)}, {"pageSize=50&near=51,7&sort=distance", ids(0, count)}, {"pageSize=2&page=2", ids(2, 4)}} {
+	}{{"pageSize=50", ids(0, count)}, {"pageSize=50&near=51,-13&sort=distance", ids(0, count)}, {"pageSize=2&page=2", ids(2, 4)}} {
 		found := x.get("/listing/find-companies?" + c.query)
 		if found.status != 200 {
 			t.Fatalf("%s: %d %.300s", c.query, found.status, found.body)
