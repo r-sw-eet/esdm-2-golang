@@ -9,16 +9,13 @@ import (
 	"testing"
 
 	"github.com/r-sw-eet/esdm-2-golang/internal/emit"
+	"github.com/r-sw-eet/esdm-2-golang/internal/vectors"
 )
 
 // blueprint-test: R6-5.modules-json-names-versions
 func TestModulesJsonNamesVersions(t *testing.T) {
 	var catalog struct{ Blueprint string }
-	if text, err := os.ReadFile(filepath.Join(repo, "..", "esdm-extensions", "blueprint", "tests.json")); err == nil {
-		if err := json.Unmarshal(text, &catalog); err != nil {
-			t.Fatal(err)
-		}
-	}
+	readJSON(t, filepath.Join(vectors.Spec(t), "blueprint", "tests.json"), &catalog)
 	semver := regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 	minor := func(v string) string { return v[:strings.LastIndex(v, ".")] }
 	for _, store := range both {

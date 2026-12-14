@@ -12,6 +12,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/go/bin:$PATH"
+export ESDM_EXTENSIONS="$(scripts/spec-pin.sh)"
 
 bin="$(mktemp -d)"
 trap 'rm -rf "$bin"' EXIT

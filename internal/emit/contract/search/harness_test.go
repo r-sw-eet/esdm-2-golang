@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/r-sw-eet/esdm-2-golang/internal/emit"
+	"github.com/r-sw-eet/esdm-2-golang/internal/vectors"
 )
 
 // The tests run inside the generated app of examples/search: testdata/scan_test.go.txt goes into its package listing
@@ -93,10 +94,7 @@ func inApp(t *testing.T, name string) {
 	if os.Getenv("ESDM_IT_MONGO_URL") == "" || testing.Short() {
 		t.Skip("needs the stores: eval \"$(scripts/stores.sh up)\"")
 	}
-	family := os.Getenv("FAMILY_DIR")
-	if family == "" {
-		family, _ = filepath.Abs(filepath.Join("..", "..", "..", "..", "..", "esdm-extensions", "blueprint"))
-	}
+	family, _ := filepath.Abs(vectors.Dir(t))
 	for _, target := range targets {
 		t.Run(target[0], func(t *testing.T) {
 			run := exec.Command(testBinary(t, target), "-test.run", "^"+name+"$", "-test.count=1", "-test.v", "-test.timeout=30m")

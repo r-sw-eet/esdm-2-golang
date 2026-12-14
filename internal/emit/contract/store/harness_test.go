@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/r-sw-eet/esdm-2-golang/internal/emit"
+	"github.com/r-sw-eet/esdm-2-golang/internal/vectors"
 )
 
 // The two event stores, by the name the testdata files carry, and the target and folder of each.
@@ -221,7 +222,7 @@ func inApp(t *testing.T, name, pkg, test string, on ...string) {
 			run.Dir = filepath.Join(generated(t, name, store), folder(pkg))
 			run.Env = os.Environ()
 			if os.Getenv("FAMILY_DIR") == "" {
-				family, err := filepath.Abs(filepath.Join(repo, "..", "esdm-extensions", "blueprint"))
+				family, err := filepath.Abs(vectors.Dir(t))
 				if err != nil {
 					t.Fatal(err)
 				}

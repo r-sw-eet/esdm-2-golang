@@ -349,11 +349,11 @@ func TestVListProductOnMongo(t *testing.T) {
 	listProduct(t, false)
 }
 
-// The blueprint sits beside the repository, three folders above this module.
+// The blueprint of the spec copy pinned by scripts/spec-pin.sh beside the repository, three folders above this module.
 func TestMain(m *testing.M) {
 	if os.Getenv("FAMILY_DIR") == "" {
 		if here, err := os.Getwd(); err == nil {
-			_ = os.Setenv("FAMILY_DIR", filepath.Join(here, "..", "..", "..", "..", "esdm-extensions", "blueprint"))
+			_ = os.Setenv("FAMILY_DIR", filepath.Join(here, "..", "..", "..", "..", "esdm-extensions-pin", "v0.3.1", "esdm-extensions", "blueprint"))
 		}
 	}
 	os.Exit(m.Run())

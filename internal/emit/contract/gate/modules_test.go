@@ -10,6 +10,7 @@ import (
 
 	"github.com/r-sw-eet/esdm-2-golang/internal/emit"
 	"github.com/r-sw-eet/esdm-2-golang/internal/model"
+	"github.com/r-sw-eet/esdm-2-golang/internal/vectors"
 )
 
 func repo(t *testing.T) string {
@@ -27,7 +28,7 @@ func TestModulesJsonPassesTheCheck(t *testing.T) {
 		t.Skip("no python3")
 	}
 	root := repo(t)
-	checker := filepath.Join(root, "..", "esdm-extensions", "conformance", "modules.py")
+	checker := filepath.Join(vectors.Spec(t), "conformance", "modules.py")
 	examples, err := os.ReadDir(filepath.Join(root, "examples"))
 	if err != nil {
 		t.Fatal(err)

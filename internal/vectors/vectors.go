@@ -27,22 +27,39 @@ type Suite struct {
 	Cases []Case
 }
 
-// Dir is the blueprint folder of the family: FAMILY_DIR, or esdm-extensions/blueprint beside this repository.
+// Dir is the blueprint folder of the family: FAMILY_DIR, or the blueprint of Spec.
 func Dir(t testing.TB) string {
 	if dir := os.Getenv("FAMILY_DIR"); dir != "" {
 		return dir
 	}
+	return filepath.Join(Spec(t), "blueprint")
+}
+
+// Spec is the spec folder: ESDM_EXTENSIONS, else the copy pinned by scripts/spec-pin.sh beside this repository.
+func Spec(t testing.TB) string {
+	dir := os.Getenv("ESDM_EXTENSIONS")
+	if dir == "" {
+		dir = filepath.Join(filepath.Dir(Repo(t)), "esdm-extensions-pin", "v0.3.1", "esdm-extensions")
+	}
+	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+		t.Fatalf("no spec folder at %s: run scripts/spec-pin.sh", dir)
+	}
+	return dir
+}
+
+// Repo is the folder of this repository's go.mod, found above the test.
+func Repo(t testing.TB) string {
 	dir, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
 	}
 	for {
 		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
-			return filepath.Join(dir, "..", "esdm-extensions", "blueprint")
+			return dir
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			t.Fatal("no go.mod above the test, and FAMILY_DIR is not set")
+			t.Fatal("no go.mod above the test")
 		}
 		dir = parent
 	}

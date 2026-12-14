@@ -73,6 +73,9 @@ scripts/stores.sh down
 The live tests share one set of stores, so `go test -p 1 ./...` runs one package at a time.
 `reference/todo` is the hand-written app that the generated todo app must equal byte for byte.
 
+The tests and the conformance scripts read the spec repo from `ESDM_EXTENSIONS`; unset, from a copy of
+`../esdm-extensions` at tag v0.3.1 that `scripts/spec-pin.sh` makes in `../esdm-extensions-pin/v0.3.1/` (`scripts/test.sh` runs it; before a plain `go test`, run it once).
+
 ## Roadmap
 
 - [ ] **Event-sourcing and CQRS framework.** The generated app uses no such framework yet: its runtime is plain

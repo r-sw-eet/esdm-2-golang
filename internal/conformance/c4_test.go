@@ -18,6 +18,7 @@ import (
 
 	"github.com/r-sw-eet/esdm-2-golang/internal/emit"
 	"github.com/r-sw-eet/esdm-2-golang/internal/pure"
+	"github.com/r-sw-eet/esdm-2-golang/internal/vectors"
 )
 
 func repo(t *testing.T) string {
@@ -30,7 +31,7 @@ func repo(t *testing.T) string {
 }
 
 func family(t *testing.T, path string) string {
-	return filepath.Join(filepath.Dir(repo(t)), "esdm-extensions", "examples", path)
+	return filepath.Join(vectors.Spec(t), "examples", path)
 }
 
 func freePort(t *testing.T) int {

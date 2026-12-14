@@ -14,7 +14,8 @@ cd "$(dirname "$0")/.."
 export PATH="$HOME/go/bin:$PATH"
 REPO="$(pwd)"
 BENCH="${ESDM_BENCH:-$REPO/../esdm-bench}"
-EXTENSIONS="${ESDM_EXTENSIONS:-$REPO/../esdm-extensions}"
+export ESDM_EXTENSIONS="$(scripts/spec-pin.sh)"
+EXTENSIONS="$ESDM_EXTENSIONS"
 TARGETS=(golang-esdb golang-postgres)
 APPS=("$@")
 if [ ${#APPS[@]} -eq 0 ]; then

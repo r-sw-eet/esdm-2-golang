@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/r-sw-eet/esdm-2-golang/internal/emit"
+	"github.com/r-sw-eet/esdm-2-golang/internal/vectors"
 )
 
 // The tests inside an app: testdata/<app>/<package>/x_test.go.txt goes into that package of the app of both stores,
@@ -181,7 +182,7 @@ func inApp(t *testing.T, app, pkg, test string, on ...string) {
 			run.Dir = filepath.Join(generated(t, app, store), folder(pkg))
 			run.Env = os.Environ()
 			if os.Getenv("FAMILY_DIR") == "" {
-				family, err := filepath.Abs(filepath.Join(repo, "..", "esdm-extensions", "blueprint"))
+				family, err := filepath.Abs(vectors.Dir(t))
 				if err != nil {
 					t.Fatal(err)
 				}

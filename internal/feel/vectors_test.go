@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+
+	"github.com/r-sw-eet/esdm-2-golang/internal/vectors"
 )
 
 type vectorCase struct {
@@ -21,17 +23,10 @@ type suite struct {
 	Cases []vectorCase
 }
 
-func vectorsDir() string {
-	if dir := os.Getenv("ESDM_EXTENSIONS"); dir != "" {
-		return filepath.Join(dir, "blueprint", "vectors")
-	}
-	return filepath.Join("..", "..", "..", "esdm-extensions", "blueprint", "vectors")
-}
-
 // load reads a shared vector file; a field the runner does not know fails the test.
 func load(t *testing.T, name string, inputs, errors []string) suite {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join(vectorsDir(), name+".json"))
+	raw, err := os.ReadFile(filepath.Join(vectors.Spec(t), "blueprint", "vectors", name+".json"))
 	if err != nil {
 		t.Fatal(err)
 	}

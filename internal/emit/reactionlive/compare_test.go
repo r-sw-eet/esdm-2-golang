@@ -20,6 +20,7 @@ import (
 
 	"github.com/r-sw-eet/esdm-2-golang/internal/emit"
 	"github.com/r-sw-eet/esdm-2-golang/internal/pure"
+	"github.com/r-sw-eet/esdm-2-golang/internal/vectors"
 )
 
 // The Go app of an example beside its Rust app, each on a fresh EventSourcingDB (ESDM_REACT_RUST_ESDB_URL, _GO_): one
@@ -45,8 +46,8 @@ type scenarioStep struct {
 var examples = map[string]string{
 	"factory":       "testdata/factory.yaml",
 	"commerce":      "testdata/commerce.yaml",
-	"manufacturing": "../../../../esdm-extensions/conformance/scenarios/manufacturing.yaml",
-	"library":       "../../../../esdm-extensions/conformance/scenarios/library.yaml",
+	"manufacturing": "spec:conformance/scenarios/manufacturing.yaml",
+	"library":       "spec:conformance/scenarios/library.yaml",
 }
 
 type app struct {
@@ -356,7 +357,11 @@ func TestReactionsLikeTheRustApps(t *testing.T) {
 }
 
 func compareExample(t *testing.T, example string) {
-	text, err := os.ReadFile(examples[example])
+	path := examples[example]
+	if rest, ok := strings.CutPrefix(path, "spec:"); ok {
+		path = filepath.Join(vectors.Spec(t), rest)
+	}
+	text, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}

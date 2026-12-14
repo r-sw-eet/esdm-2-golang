@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/r-sw-eet/esdm-2-golang/internal/emit"
+	"github.com/r-sw-eet/esdm-2-golang/internal/vectors"
 )
 
 // The tests of the engine from inside the app: the files of testdata go into the package process of the generated
@@ -48,7 +49,7 @@ func inApp(t *testing.T, name string) {
 	run := exec.Command(binary, "-test.run", "^"+name+"$", "-test.count=1", "-test.v", "-test.timeout=10m")
 	run.Env = os.Environ()
 	if os.Getenv("FAMILY_DIR") == "" {
-		family, err := filepath.Abs(filepath.Join("..", "..", "..", "..", "esdm-extensions", "blueprint"))
+		family, err := filepath.Abs(vectors.Dir(t))
 		if err != nil {
 			t.Fatal(err)
 		}

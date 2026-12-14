@@ -5,7 +5,8 @@ set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
-export FAMILY_DIR="${FAMILY_DIR:-$(cd "$root/../esdm-extensions/blueprint" && pwd)}"
+export ESDM_EXTENSIONS="$(scripts/spec-pin.sh)"
+export FAMILY_DIR="${FAMILY_DIR:-$ESDM_EXTENSIONS/blueprint}"
 export GOFLAGS="${GOFLAGS:--p=4}"
 
 go build ./... && go vet ./...

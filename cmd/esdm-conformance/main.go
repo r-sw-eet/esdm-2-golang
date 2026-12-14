@@ -115,10 +115,10 @@ func repoRoot() string {
 	return filepath.Dir(filepath.Dir(filepath.Dir(file)))
 }
 
-// defaultExtensions is $ESDM_EXTENSIONS, else the esdm-extensions checkout next to this repository.
+// defaultExtensions is $ESDM_EXTENSIONS, else the spec copy pinned by scripts/spec-pin.sh next to this repository.
 func defaultExtensions() string {
 	if dir := os.Getenv("ESDM_EXTENSIONS"); dir != "" {
 		return dir
 	}
-	return filepath.Join(filepath.Dir(repoRoot()), "esdm-extensions")
+	return filepath.Join(filepath.Dir(repoRoot()), "esdm-extensions-pin", "v0.3.1", "esdm-extensions")
 }
